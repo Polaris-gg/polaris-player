@@ -48,7 +48,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
             Tab::Home => tr!("Home"),
             Tab::Library => tr!("Library"),
@@ -78,10 +78,10 @@ pub enum NavRequest {
 
 enum PageView {
     Playlist(Entity<PlaylistPage>),
-    Artist(Entity<ArtistPage>),
-    Discography(Entity<DiscographyPage>),
-    Category(Entity<CategoryPage>),
-    AllMoods(Entity<AllMoodsPage>),
+    Artist(Entity<ArtistPage>, String),
+    Discography(Entity<DiscographyPage>, String),
+    Category(Entity<CategoryPage>, String),
+    AllMoods(Entity<AllMoodsPage>, String),
     History(Entity<HistoryPage>),
 }
 
@@ -1080,14 +1080,10 @@ impl AppRoot {
                 }
             }
             PlayerEvent::Queue => {
-                if self.core.player.state().queue_length() == 0 {
-                    if self.show_queue || self.expanded {
-                        self.show_queue = false;
-                        self.expanded = false;
-                        cx.notify();
-                    }
-                } else if self.stack().last().is_some_and(|p| matches!(p, PageView::Playlist(page) if page.read(cx).title() == tr!("Downloaded Songs"))) {
-                    // keep the downloads page fresh when the queue changes
+                if self.core.player.state().queue_length() == 0 && (self.show_queue || self.expanded) {
+                    self.show_queue = false;
+                    self.expanded = false;
+                    cx.notify();
                 }
             }
             PlayerEvent::Track => {
@@ -1305,7 +1301,7 @@ impl AppRoot {
                 IconName::ArrowLeft,
                 18.0,
                 theme.fg,
-                Some(tr!("Go Back")),
+                Some(tr!("Go Back").as_str()),
                 cx.listener(|this, _, _window, cx| this.go_back(cx)),
             ));
         }
@@ -1314,7 +1310,7 @@ impl AppRoot {
             IconName::Search,
             17.0,
             theme.fg,
-            Some(tr!("Search")),
+            Some(tr!("Search").as_str()),
             cx.listener(|this, _, _window, cx| {
                 if this.search_open {
                     this.close_search(cx);
@@ -1381,7 +1377,7 @@ impl AppRoot {
                 IconName::RefreshCw,
                 16.0,
                 theme.fg,
-                Some(tr!("Refresh")),
+                Some(tr!("Refresh").as_str()),
                 cx.listener(|this, _, _window, cx| this.refresh_current(cx)),
             ));
         }
@@ -1414,7 +1410,7 @@ impl AppRoot {
                     if rows.is_empty() && upload_status.is_none() {
                         list = list.child(div().text_size(px(13.0)).text_color(theme_for_pop.dim_fg).child(tr!("No active downloads")));
                     }
-                    for (title, status, percent, video_id) in rows {
+                    for (title, status, percent, video_id) in rows.clone() {
                         let theme_row = theme_for_pop.clone();
                         let downloads_row = downloads.clone();
                         let root_row = root_for_pop.clone();
@@ -1502,9 +1498,8 @@ impl AppRoot {
             };
             let popover = Popover::new("account-popover")
                 .trigger(
-                    div()
-                        .id("account-btn")
-                        .cursor_pointer()
+                    Button::new("account-btn")
+                        .ghost()
                         .rounded_full()
                         .p(px(2.0))
                         .hover({
@@ -1534,10 +1529,12 @@ impl AppRoot {
                         (tr!("Sign Out"), IconName::LogOut, Box::new({ let root = root.clone(); move |cx| { let _ = root.update(cx, |root, cx| root.sign_out(cx)); } })),
                     ];
                     for (label, icon_name, action) in items {
-                        let theme_item = theme.clone();
+                        let hover = theme.hover;
+                        let fg = theme.fg;
+                        let id = label.clone();
                         pop = pop.child(
                             div()
-                                .id(label)
+                                .id(id)
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -1545,9 +1542,9 @@ impl AppRoot {
                                 .py(px(7.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(theme_item.hover))
-                                .child(icon(icon_name, 16.0, theme_item.fg))
-                                .child(div().text_size(px(13.0)).text_color(theme_item.fg).child(label))
+                                .hover(move |s| s.bg(hover))
+                                .child(icon(icon_name, 16.0, fg))
+                                .child(div().text_size(px(13.0)).text_color(fg).child(label))
                                 .on_click(move |_, _window, cx| action(cx)),
                         );
                     }
@@ -1586,6 +1583,7 @@ impl AppRoot {
                         let root_d = root_menu.clone();
                         let root_e = root_menu.clone();
                         let root_f = root_menu.clone();
+                        let player_quit = player_menu.clone();
                         let menu = menu
                             .label(tr!("Appearance"))
                             .item(PopupMenuItem::new(tr!("Follow System")).icon(icon(IconName::Monitor, 16.0, theme_menu.fg)).checked(color_scheme == "default").on_click(move |_, _window, cx| {
@@ -1631,7 +1629,7 @@ impl AppRoot {
                             }))
                             .separator()
                             .item(PopupMenuItem::new(tr!("Quit")).icon(icon(IconName::LogOut, 16.0, theme_menu.fg)).on_click(move |_, _window, cx| {
-                                player_menu.stop();
+                                player_quit.stop();
                                 cx.quit();
                             }));
                         menu
@@ -1683,7 +1681,9 @@ impl AppRoot {
             let mut recents = div().w_full().max_w(px(640.0)).v_flex().gap_1();
             recents = recents.child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.dim_fg).px(px(4.0)).child(tr!("Recent searches")));
             for query in self.recent_searches.clone() {
-                let t = theme.clone();
+                let hover = theme.hover;
+                let dim_fg = theme.dim_fg;
+                let fg = theme.fg;
                 let q = query.clone();
                 recents = recents.child(
                     div()
@@ -1695,9 +1695,9 @@ impl AppRoot {
                         .py(px(6.0))
                         .rounded(px(8.0))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(t.hover))
-                        .child(icon(IconName::Search, 14.0, t.dim_fg))
-                        .child(div().text_size(px(13.0)).text_color(t.fg).child(query))
+                        .hover(move |s| s.bg(hover))
+                        .child(icon(IconName::Search, 14.0, dim_fg))
+                        .child(div().text_size(px(13.0)).text_color(fg).child(query))
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.search_text = q.clone();
                             this.pending_set_search = Some(q.clone());
@@ -1707,7 +1707,7 @@ impl AppRoot {
                         })),
                 );
             }
-            let t = theme.clone();
+            let hover = theme.hover;
             recents = recents.child(
                 div()
                     .id("clear-recent-searches")
@@ -1715,7 +1715,7 @@ impl AppRoot {
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(8.0))
-                    .hover(move |s| s.bg(t.hover))
+                    .hover(move |s| s.bg(hover))
                     .text_size(px(12.0))
                     .text_color(theme.accent_text)
                     .child(tr!("Clear Recent Searches"))

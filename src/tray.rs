@@ -4,7 +4,7 @@
 //! have their shell's media controls and get nothing here.
 
 #[cfg(not(windows))]
-pub fn start(_core: &crate::core::CoreRef, _async_cx: gpui::AsyncApp) {}
+pub fn start(_core: &crate::core::CoreRef, _async_cx: gpui_kit::AsyncApp) {}
 
 #[cfg(not(windows))]
 pub fn stop() {}
@@ -44,7 +44,7 @@ mod win {
     struct Tray {
         hwnd: HWND,
         core: Rc<Core>,
-        async_cx: gpui::AsyncApp,
+        async_cx: gpui_kit::AsyncApp,
         /// Explorer broadcasts this after it restarts, and every icon must be added again.
         taskbar_created: u32,
     }
@@ -55,7 +55,7 @@ mod win {
         static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     }
 
-    pub fn start(core: &CoreRef, async_cx: gpui::AsyncApp) {
+    pub fn start(core: &CoreRef, async_cx: gpui_kit::AsyncApp) {
         match create_window() {
             Ok(hwnd) => {
                 // SAFETY: a static NUL-terminated name.

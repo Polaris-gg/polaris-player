@@ -26,7 +26,7 @@ pub fn icon_button(
     name: IconName,
     size: f32,
     color: Hsla,
-    tooltip: Option<&'static str>,
+    tooltip: Option<&str>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> Button {
     let button = Button::new(id).ghost().icon(icon(name, size, color)).on_click(on_click);
@@ -44,7 +44,7 @@ pub fn round_icon_button(
     box_size: f32,
     bg: Hsla,
     fg: Hsla,
-    tooltip: Option<&'static str>,
+    tooltip: Option<&str>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> Button {
     let button = Button::new(id)
@@ -212,11 +212,12 @@ pub fn chip(label: impl Into<SharedString>, theme: &AppTheme) -> Div {
 
 /// A clickable card/row surface with hover highlighting.
 pub fn hover_surface(id: impl Into<ElementId>, theme: &AppTheme) -> gpui_kit::Stateful<Div> {
-    let theme = theme.clone();
+    let hover = theme.hover;
+    let selected = theme.selected;
     div()
         .id(id)
         .rounded(px(ROW_RADIUS))
         .cursor_pointer()
-        .hover(move |style| style.bg(theme.hover))
-        .active(move |style| style.bg(theme.selected))
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(selected))
 }

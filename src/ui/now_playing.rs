@@ -405,7 +405,9 @@ impl NowPlaying {
         let mut tabs = div().h_flex().flex_none().gap_2().px(px(16.0)).pb(px(6.0));
         for (label, tab) in [(tr!("Queue"), CompactTab::Queue), (tr!("Lyrics"), CompactTab::Lyrics)] {
             let active = self.compact_tab == tab;
-            let t = theme.clone();
+            let selected_bg = theme.selected;
+            let tab_bg = theme.card_bg;
+            let fg = if active { theme.fg } else { theme.dim_fg };
             tabs = tabs.child(
                 div()
                     .id(ElementId::Name(format!("np-tab-{label}").into()))
@@ -415,11 +417,11 @@ impl NowPlaying {
                     .py(px(7.0))
                     .rounded_full()
                     .cursor_pointer()
-                    .when(active, move |s| s.bg(t.selected))
-                    .when(!active, move |s| s.bg(t.card_bg))
+                    .when(active, move |s| s.bg(selected_bg))
+                    .when(!active, move |s| s.bg(tab_bg))
                     .text_size(px(13.0))
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .text_color(if active { t.fg } else { t.dim_fg })
+                    .text_color(fg)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.compact_tab = tab;

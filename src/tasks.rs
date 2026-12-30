@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::time::Duration;
 
-use gpui::{BackgroundExecutor, ForegroundExecutor};
+use gpui_kit::{BackgroundExecutor, ForegroundExecutor};
 
 thread_local! {
     static FOREGROUND: RefCell<Option<ForegroundExecutor>> = RefCell::new(None);
@@ -24,7 +24,7 @@ thread_local! {
 
 /// Install the GPUI executors. Call once right after the application starts,
 /// before any player or service task is spawned.
-pub fn init(cx: &mut gpui::App) {
+pub fn init(cx: &mut gpui_kit::App) {
     FOREGROUND.with(|slot| *slot.borrow_mut() = Some(cx.foreground_executor().clone()));
     BACKGROUND.with(|slot| *slot.borrow_mut() = Some(cx.background_executor().clone()));
 }

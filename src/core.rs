@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AppContext, Context, Entity, EventEmitter, Subscription};
+use gpui_kit::{AppContext, Context, Entity, EventEmitter, Subscription};
 
 use crate::downloads::Downloads;
 use crate::local_library::LocalLibrary;

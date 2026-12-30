@@ -134,13 +134,13 @@ impl Snapshot {
     fn metadata(&self) -> Metadata {
         let mut builder = Metadata::builder().trackid(self.track_id());
         if !self.title.is_empty() {
-            builder = builder.title(&self.title);
+            builder = builder.title(self.title.clone());
         }
         if !self.artists.is_empty() {
             builder = builder.artist(self.artists.clone());
         }
         if !self.album.is_empty() {
-            builder = builder.album(&self.album);
+            builder = builder.album(self.album.clone());
         }
         let art = self.art();
         if !art.is_empty() {
@@ -372,7 +372,7 @@ pub struct Mpris {
 
 impl Mpris {
     /// Publish the player on D-Bus. Failure is logged and the app carries on.
-    pub fn start(core: &CoreRef, async_cx: gpui::AsyncApp) -> Rc<Self> {
+    pub fn start(core: &CoreRef, async_cx: gpui_kit::AsyncApp) -> Rc<Self> {
         let (tx, rx) = async_channel::unbounded::<Command>();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let this = Rc::new(Self {
@@ -441,7 +441,7 @@ impl Mpris {
 
     /// Apply what the shell sends. Runs on the GPUI main thread, so it calls
     /// the controller directly; seeks and volume reach GStreamer through it.
-    fn pump_commands(self: &Rc<Self>, rx: async_channel::Receiver<Command>, async_cx: gpui::AsyncApp) {
+    fn pump_commands(self: &Rc<Self>, rx: async_channel::Receiver<Command>, async_cx: gpui_kit::AsyncApp) {
         let player = self.player.clone();
         let weak = Rc::downgrade(self);
         crate::tasks::spawn(async move {

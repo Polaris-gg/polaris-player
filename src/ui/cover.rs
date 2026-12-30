@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use gpui::{px, AnyElement, App, AsyncApp, Hsla, Image as GpuiImage, ImageFormat as GpuiImageFormat, ObjectFit, Styled as _, StyledImage as _};
+use gpui_kit::{px, AnyElement, App, AsyncApp, Hsla, Image as GpuiImage, ImageFormat as GpuiImageFormat, ObjectFit, Styled as _, StyledImage as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, ActiveTheme as _};
 use gpui_kit::{div, img, prelude::*};
@@ -174,7 +174,7 @@ pub async fn fetch_cover_bytes(http: &reqwest::Client, auth: Option<&HttpAuth>, 
     for candidate in fallback_chain(url, target) {
         let mut request = http.get(&candidate);
         if let Some(auth) = auth.filter(|_| ["youtube.com", "ytimg.com", "googleusercontent.com", "ggpht.com"].iter().any(|d| candidate.contains(d))) {
-            request = request.header("Cookie", &auth.cookie).header("User-Agent", &auth.user_agent);
+            request = request.header("Cookie", auth.cookie.as_str()).header("User-Agent", auth.user_agent.as_str());
         }
         match request.send().await.and_then(|r| r.error_for_status()) {
             Ok(response) => match response.bytes().await {

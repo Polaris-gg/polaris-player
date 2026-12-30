@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{px, App, Hsla, Rgba};
+use gpui_kit::{px, App, Hsla, Rgba};
 use gpui_kit::component::{ActiveTheme as _, Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{rgb, Global};
 
@@ -73,7 +73,7 @@ fn rgba_hex(rgb: Rgb) -> u32 {
 }
 
 fn hsla(rgb: Rgb, alpha: f32) -> Hsla {
-    Hsla::from(rgb(rgba_hex(rgb))).alpha(alpha)
+    Hsla::from(gpui_kit::rgb(rgba_hex(rgb))).alpha(alpha)
 }
 
 fn hex(v: &str) -> Rgb {
@@ -217,7 +217,6 @@ impl AppTheme {
             t.colors.list = colors.view_bg;
             t.colors.list_hover = colors.hover;
             t.colors.list_active = colors.selected;
-            t.colors.list_active_foreground = colors.fg;
             t.colors.list_even = colors.view_bg;
             t.colors.danger = colors.danger;
             t.colors.danger_foreground = colors.danger_fg;
@@ -230,7 +229,6 @@ impl AppTheme {
             t.colors.link_active = colors.accent_text;
             t.colors.title_bar = colors.header_bg;
             t.colors.title_bar_border = colors.border;
-            t.colors.title_bar_foreground = colors.fg;
             t.colors.switch = colors.accent;
             t.colors.switch_thumb = colors.accent_fg;
             t.colors.slider_bar = colors.accent;
@@ -238,7 +236,7 @@ impl AppTheme {
             t.colors.scrollbar_thumb = colors.dim_fg;
             t.colors.scrollbar_thumb_hover = colors.fg;
             t.colors.selection = colors.selected;
-            t.colors.overlay = gpui::hsla(0.0, 0.0, 0.0, 0.45);
+            t.colors.overlay = gpui_kit::hsla(0.0, 0.0, 0.0, 0.45);
         });
     }
 }

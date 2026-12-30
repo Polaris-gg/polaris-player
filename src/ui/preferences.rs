@@ -800,7 +800,7 @@ impl PreferencesView {
                     return;
                 }
                 this.save("download_folder_structure", json!(key), cx);
-                this.reorganize(cx, tr!("Structure saved. Existing files will be reorganized after downloads finish."));
+                this.reorganize(cx, &tr!("Structure saved. Existing files will be reorganized after downloads finish."));
             },
         ));
         downloads.push(
@@ -843,7 +843,7 @@ impl PreferencesView {
             theme,
             cx.listener(|this: &mut Self, checked: &bool, _, cx| {
                 this.save("use_songs_subdir", json!(*checked), cx);
-                this.reorganize(cx, tr!("Subfolder setting saved. Existing files will be reorganized after downloads finish."));
+                this.reorganize(cx, &tr!("Subfolder setting saved. Existing files will be reorganized after downloads finish."));
             }),
         ));
         downloads.push(switch_row(
