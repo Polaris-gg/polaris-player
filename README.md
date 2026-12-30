@@ -3,30 +3,16 @@
 
 <h3 style="font-size: 30px"> Mixtapes </h3>
 
-A modern, Linux-first YouTube Music player built with GTK4 and Libadwaita.
-<br><small>formerly known as Muse</small>
+A modern YouTube Music player built with Rust and [GPUI](https://gpui.rs), Zed's GPU-accelerated UI framework.
+<br><small>formerly known as Muse · GPUI rewrite of Mixtapes</small>
 
 </div>
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/m-obeid/Mixtapes)](https://github.com/m-obeid/Mixtapes/stargazers)
-[![GitHub issues](https://img.shields.io/github/issues/m-obeid/Mixtapes)](https://github.com/m-obeid/Mixtapes/issues)
-[![AUR](https://img.shields.io/aur/version/mixtapes-git)](https://aur.archlinux.org/packages/mixtapes-git)
-[![Flatpak CI](https://img.shields.io/github/actions/workflow/status/m-obeid/Mixtapes/build-flatpak.yml?label=Flatpak%20Build)](https://github.com/m-obeid/Mixtapes/actions/workflows/build-flatpak.yml)
-[![Windows Build](https://img.shields.io/github/actions/workflow/status/m-obeid/Mixtapes/build-windows.yml?label=Windows%20Build)](https://github.com/m-obeid/Mixtapes/actions/workflows/build-windows.yml)
-[![Windows Download](https://img.shields.io/badge/Windows-Download%20Installer-blue?logo=windows)](https://github.com/m-obeid/Mixtapes/releases)
-[![macOS Build](https://img.shields.io/github/actions/workflow/status/m-obeid/Mixtapes/build-macos.yml?label=macOS%20Build)](https://github.com/m-obeid/Mixtapes/actions/workflows/build-macos.yml)
-[![macOS Download](https://img.shields.io/badge/macOS-Download%20DMG-blue?logo=apple)](#macos)
+[![CI](https://github.com/staraepp/mixtapes-gpui/actions/workflows/ci.yml/badge.svg)](https://github.com/staraepp/mixtapes-gpui/actions/workflows/ci.yml)
 
 > [!NOTE]
-> This software is in alpha. Expect bugs and missing features.
-> It is not affiliated with, funded, authorized, endorsed, or in any way associated with YouTube, Google LLC or any of their affiliates and subsidiaries.
-> Help is always appreciated through donations or contributions - feel free to open an issue or a pull request!
-
-<br>
-
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/M8P12091FB)
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/m-obeid?style=for-the-badge&logo=githubsponsors)](https://github.com/sponsors/m-obeid/)
+> This branch is a full rewrite of the Mixtapes user interface on GPUI. Playback, downloads, lyrics, scrobbling, local library, Discord presence, MPRIS and the demo harness are ported to run under GPUI instead of GTK4/libadwaita.
 
 <br clear="both"/>
 
@@ -73,6 +59,25 @@ A modern, Linux-first YouTube Music player built with GTK4 and Libadwaita.
 - **Playlist Editing** - Reorder, multi-select edit, change covers, visibility, and metadata
 - **Caching** - Cached data for snappy performance
 - **Responsive UI** - Adaptive layout built with Libadwaita
+
+## Building from source (GPUI)
+
+Linux packages (Debian/Ubuntu names):
+
+```sh
+sudo apt-get install build-essential pkg-config cmake ninja-build clang \
+  libssl-dev libsqlite3-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libx11-dev libxcb1-dev libxcb-xkb-dev \
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libxcb-randr0-dev libxcb-util-dev libxcb-cursor-dev \
+  libfontconfig1-dev libfreetype6-dev libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+cargo build --release
+./target/release/mixtapes
+```
+
+The build is checked by GitHub Actions (`.github/workflows/ci.yml`): `cargo check --all-targets`, `cargo test`, and a release build.
 
 ## Installation
 

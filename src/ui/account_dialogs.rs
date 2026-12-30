@@ -7,14 +7,13 @@
 
 use std::rc::Rc;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, px, rgb, white, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -1121,7 +1120,7 @@ impl Render for ReleaseNotesView {
 }
 
 pub fn open_release_notes(core: CoreRef, window: &mut Window, cx: &mut App) {
-    let Some(release) = LATEST.clone() else {
+    let Some(release) = LATEST.as_ref().cloned() else {
         return;
     };
     let show_donation = pref_bool(&core, SHOW_DONATION_PROMPT_PREF, true);

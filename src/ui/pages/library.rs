@@ -1705,10 +1705,9 @@ fn request_remove_collection_downloads(
     window
         .spawn(cx, async move |cx| {
             let tracks = handle.await.unwrap_or_default();
-            cx.update(|window, cx| {
+            let _ = cx.update(|window, cx| {
                 confirm_remove_downloads(window, cx, &core_cb, &root_cb, &tracks);
-            })
-            .ok();
+            });
         })
         .detach();
 }
@@ -1900,7 +1899,7 @@ fn visible_items(items: &[MediaItem], sort: u32, query: &str) -> Vec<MediaItem> 
         .filter(|(_, item)| matches_query(item, query))
         .collect();
     indexed.sort_by(|(left_index, left), (right_index, right)| {
-        compare_rows(sort, left, *left_index as u32, right, *right_index as u32)
+        compare_rows(sort, *left, *left_index as u32, *right, *right_index as u32)
     });
     indexed.into_iter().map(|(_, item)| item.clone()).collect()
 }

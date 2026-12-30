@@ -14,7 +14,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, SharedString,
@@ -1467,7 +1467,7 @@ impl PreferencesView {
         }
     }
 
-    fn begin_lastfm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_lastfm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.lastfm_connecting {
             return;
         }
@@ -1481,13 +1481,13 @@ impl PreferencesView {
         let poll_scrobbler = self.core.scrobbler.clone();
         let root = self.root.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let outcome = request.await;
             let (token, url) = match outcome {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     let message = format!("Last.fm: {err}");
-                    let _ = this.update_in(cx, |this, _window, cx| {
+                    let _ = this.update(cx, |this, cx| {
                         this.lastfm_connecting = false;
                         this.lastfm_status = None;
                         this.toast(message, cx);
@@ -1497,7 +1497,7 @@ impl PreferencesView {
                 }
                 Err(err) => {
                     let message = format!("Last.fm: {err}");
-                    let _ = this.update_in(cx, |this, _window, cx| {
+                    let _ = this.update(cx, |this, cx| {
                         this.lastfm_connecting = false;
                         this.lastfm_status = None;
                         this.toast(message, cx);
@@ -1507,8 +1507,8 @@ impl PreferencesView {
                 }
             };
 
-            let _ = cx.update(|_window, cx| cx.open_url(&url));
-            let _ = this.update_in(cx, |this, _window, cx| {
+            cx.update(|cx| cx.open_url(&url));
+            let _ = this.update(cx, |this, cx| {
                 this.lastfm_status = Some(tr!("Approve access in the browser tab that just opened..."));
                 cx.notify();
             });
@@ -1524,9 +1524,10 @@ impl PreferencesView {
                     } else {
                         tr!("Scrobbling to Last.fm as {name}", name = name)
                     };
-                    let _ = this.update_in(cx, |this, _window, cx| {
+                    let _ = this.update(cx, |this, cx| {
                         this.lastfm_connecting = false;
                         this.lastfm_status = None;
+                        let root = root.clone();
                         let _ = root.update(cx, |root, cx| root.toast(message.clone(), cx));
                         cx.notify();
                     });
@@ -1534,7 +1535,7 @@ impl PreferencesView {
                 }
             }
 
-            let _ = this.update_in(cx, |this, _window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.lastfm_connecting = false;
                 this.lastfm_status = None;
                 this.toast(tr!("Last.fm authorization timed out"), cx);
@@ -1747,7 +1748,9 @@ impl PreferencesView {
     }
 
     fn use_download_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        save_pref(&self.core, crate::paths::MUSIC_FOLDER_PREF, json!(folder.to_string_lossy().as_ref()));
+        self.core.paths.update_prefs(|prefs| {
+            prefs.insert(crate::paths::MUSIC_FOLDER_PREF.to_owned(), Value::String(folder.to_string_lossy().into_owned()));
+        });
         self.touch(cx);
         self.toast(tr!("The new folder is used after a restart"), cx);
     }
@@ -1762,7 +1765,7 @@ impl PreferencesView {
         cx.spawn(async move |_this, cx| {
             match handle.await {
                 Ok(Ok(Ok(_))) => {
-                    save_pref(&core, crate::paths::MUSIC_FOLDER_PREF, json!(folder.to_string_lossy().as_ref()));
+                    save_pref(&core, crate::paths::MUSIC_FOLDER_PREF, Value::String(folder.to_string_lossy().into_owned()));
                     cx.update(|cx| {
                         let _ = root.update(cx, |root, cx| {
                             root.on_prefs_changed(cx);

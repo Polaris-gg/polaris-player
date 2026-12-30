@@ -51,7 +51,7 @@ impl HomePage {
     pub fn new(core: CoreRef, root: Entity<AppRoot>, cx: &mut Context<Self>) -> Self {
         let hub = core.hub.clone();
         let sub = cx.subscribe(&hub, |this: &mut Self, _hub, event: &PlayerEvent, cx| match event {
-            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted => cx.notify(),
+            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted | PlayerEvent::Auth => cx.notify(),
             _ => {}
         });
         let mut page = Self {
@@ -206,7 +206,7 @@ impl HomePage {
             let shown = tr!("Quick picks");
             let header = self.section_header("Quick picks", &shown, None, None, theme, cx);
             let cols = if compact { 4 } else { 3 };
-            let grid = self.speed_dial_grid(local_feed::QUICK_PICKS_TITLE, &self.dial, cols, compact, theme, cx, "home-quick");
+            let grid = self.speed_dial_grid(&shown, &self.dial, cols, compact, theme, cx, "home-quick");
             content = content.child(div().w_full().flex().flex_col().gap(px(10.0)).child(header).child(grid));
         }
 

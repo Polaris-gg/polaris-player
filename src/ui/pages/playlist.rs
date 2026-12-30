@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::*;
@@ -21,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::core::CoreRef;
-use crate::local_library::{self, LocalLibrary};
+use crate::local_library;
 use crate::model::{HttpAuth, LikeStatus, MediaItem, Named, Person, Track, VideoId};
 use crate::net::cache::{CachedMeta, CachedPlaylist, SortMetric};
 use crate::net::playlists::{self, PlaylistDetails};
@@ -397,12 +398,12 @@ impl PlaylistPage {
         if id == "DOWNLOADS" {
             page.virtual_source = Some(VirtualSource::Downloads);
             if page.title.is_empty() {
-                page.title = "Downloaded Songs".to_owned();
+                page.title = tr!("Downloaded Songs");
             }
         } else if id == "UPLOADS" {
             page.virtual_source = Some(VirtualSource::Uploads);
             if page.title.is_empty() {
-                page.title = "Uploaded Songs".to_owned();
+                page.title = tr!("Uploaded Songs");
             }
         }
         page.load(cx, false);
@@ -419,18 +420,18 @@ impl PlaylistPage {
         match &source {
             VirtualSource::Downloads => {
                 page.id = "DOWNLOADS".to_owned();
-                page.title = "Downloaded Songs".to_owned();
+                page.title = tr!("Downloaded Songs");
                 page.empty_message = "Nothing here is downloaded".to_owned();
             }
             VirtualSource::Uploads => {
                 page.id = "UPLOADS".to_owned();
-                page.title = "Uploaded Songs".to_owned();
+                page.title = tr!("Uploaded Songs");
                 page.is_uploads = true;
                 page.empty_message = "No uploaded songs".to_owned();
             }
             VirtualSource::UploadArtist { browse_id, name } => {
                 page.id = format!("UPLOAD_ARTIST::{browse_id}");
-                page.title = if name.is_empty() { "Uploaded Songs".to_owned() } else { name.clone() };
+                page.title = if name.is_empty() { tr!("Uploaded Songs") } else { name.clone() };
                 page.is_uploads = true;
                 page.empty_message = "No uploaded songs".to_owned();
             }
@@ -464,7 +465,7 @@ impl PlaylistPage {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.description_expanded = false;
-        self.load(cx, false);
+        self.load(cx, true);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -473,6 +474,10 @@ impl PlaylistPage {
     }
 
     pub fn reload_downloads(&mut self, cx: &mut Context<Self>) {
+        if !self.is_downloads_page() {
+            cx.notify();
+            return;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.reload_downloads_inner();
         cx.notify();
@@ -491,14 +496,18 @@ impl PlaylistPage {
     }
 
     fn is_downloads_page(&self) -> bool {
-        matches!(self.virtual_source, Some(VirtualSource::Downloads)) || self.id == "DOWNLOADS"
+        self.id == "DOWNLOADS"
+            || self
+                .virtual_source
+                .as_ref()
+                .is_some_and(|source| matches!(source, VirtualSource::Downloads))
     }
 
     fn is_uploads_page(&self) -> bool {
-        matches!(
-            self.virtual_source,
-            Some(VirtualSource::Uploads) | Some(VirtualSource::UploadArtist { .. })
-        ) || self.is_uploads
+        self.is_uploads
+            || self.virtual_source.as_ref().is_some_and(|source| {
+                matches!(source, VirtualSource::Uploads | VirtualSource::UploadArtist { .. })
+            })
     }
 
     fn queue_id(&self) -> String {
@@ -528,7 +537,7 @@ impl PlaylistPage {
         let total: u32 = tracks.iter().filter_map(|t| t.duration_seconds).sum();
         let n = tracks.len();
         if self.title.is_empty() {
-            self.title = "Downloaded Songs".to_owned();
+            self.title = tr!("Downloaded Songs");
         }
         self.description.clear();
         self.description_expanded = false;
@@ -552,7 +561,7 @@ impl PlaylistPage {
 
     fn load(&mut self, cx: &mut Context<Self>, clear_cache: bool) {
         self.generation = self.generation.wrapping_add(1);
-        let gen = self.generation;
+        let generation_id = self.generation;
         self.metric_loading = false;
         self.loading = true;
         let source = self.virtual_source.clone();
@@ -596,7 +605,7 @@ impl PlaylistPage {
                     cx.spawn(async move |this, cx| {
                         let result = handle.await;
                         let _ = this.update(cx, |this, cx| {
-                            if this.generation != gen {
+                            if this.generation != generation_id {
                                 return;
                             }
                             this.loading = false;
@@ -658,7 +667,7 @@ impl PlaylistPage {
                     cx.spawn(async move |this, cx| {
                         let result = handle.await;
                         let _ = this.update(cx, |this, cx| {
-                            if this.generation != gen {
+                            if this.generation != generation_id {
                                 return;
                             }
                             this.loading = false;
@@ -786,11 +795,11 @@ impl PlaylistPage {
         }
         self.loading = true;
         cx.notify();
-        self.spawn_details_fetch(cx, gen, had_cached);
+        self.spawn_details_fetch(cx, generation_id, had_cached);
         self.warm_library_ids(cx);
     }
 
-    fn spawn_details_fetch(&self, cx: &mut Context<Self>, gen: u64, delayed: bool) {
+    fn spawn_details_fetch(&self, cx: &mut Context<Self>, generation_id: u64, delayed: bool) {
         let core = self.core.clone();
         let id = self.id.clone();
         cx.spawn(async move |this, cx| {
@@ -798,7 +807,7 @@ impl PlaylistPage {
                 cx.background_executor().timer(AUTO_REFRESH_DELAY).await;
             }
             let still = this
-                .update(cx, |this, _| this.generation == gen && this.id == id)
+                .update(cx, |this, _| this.generation == generation_id && this.id == id)
                 .unwrap_or(false);
             if !still {
                 return;
@@ -812,7 +821,7 @@ impl PlaylistPage {
                 .spawn(async move { fetch_details(&*api, &http, auth, id_c).await });
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != gen || this.id != id {
+                if this.generation != generation_id || this.id != id {
                     return;
                 }
                 this.loading = false;
@@ -1448,10 +1457,10 @@ impl PlaylistPage {
             let metric = if kind == SortKind::Views {
                 playlists::playlist_view_counts(&http, auth.as_ref(), &id_c).await
             } else {
-                let browse: &dyn crate::net::browse::Browse = api.as_ref();
+                let browse: &dyn crate::net::browse::Browse = &*api;
                 playlists::playlist_added_dates(browse, &id_c).await
-            }
-            .unwrap_or_default();
+            };
+            let metric = metric.unwrap_or_default();
             if !metric.is_empty() {
                 caches.set_sort_metric(cache_kind, &browse_id, metric.clone());
             }
@@ -1763,7 +1772,7 @@ impl PlaylistPage {
         let api = core.net.client().api();
         let vid = video_id.clone();
         let handle = core.net.spawn(async move {
-            playlists::get_watch_playlist(&*api, Some(&vid), None, 1, false).await
+            playlists::get_watch_playlist(&*api, Some(vid.as_str()), None, 1, false).await
         });
         cx.spawn(async move |_this, cx| {
             match handle.await {

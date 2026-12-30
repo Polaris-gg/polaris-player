@@ -82,7 +82,7 @@ impl ExplorePage {
             .to_owned();
         let hub = core.hub.clone();
         let sub = cx.subscribe(&hub, |this: &mut Self, _hub, event: &PlayerEvent, cx| match event {
-            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted => cx.notify(),
+            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted | PlayerEvent::Auth => cx.notify(),
             _ => {}
         });
         let mut page = Self {
