@@ -296,7 +296,7 @@ impl NowPlaying {
             )
     }
 
-    fn render_desktop_main(&self, theme: &theme::AppTheme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_desktop_main(&self, theme: &theme::AppTheme, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let state = self.core.player.state();
         let track = self.core.player.current_track();
         let video_id = state.video_id();
@@ -307,6 +307,7 @@ impl NowPlaying {
         let album = track.as_ref().and_then(|t| t.album.as_ref()).map(|a| a.name.clone()).unwrap_or_default();
 
         div()
+            .id("np-desktop-scroll")
             .v_flex()
             .items_center()
             .gap_4()

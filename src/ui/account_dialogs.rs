@@ -438,9 +438,15 @@ impl LoginView {
                     StatusKind::Success => theme.success,
                     StatusKind::Error => theme.danger,
                 };
-                div().id("login-status").w_full().text_sm().text_color(color).child(text.clone())
+                div()
+                    .id("login-status")
+                    .w_full()
+                    .text_sm()
+                    .text_color(color)
+                    .child(text.clone())
+                    .into_any_element()
             }
-            None => div().w_full(),
+            None => div().w_full().into_any_element(),
         };
 
         div()

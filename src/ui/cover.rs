@@ -126,7 +126,7 @@ fn disk_path_any_size(url: &str, skip: Option<u32>) -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let size: u32 = name.strip_prefix(&prefix)?.parse().ok()?;
+            let size: u32 = name.strip_prefix(prefix.as_str())?.parse().ok()?;
             (Some(size) != skip).then(|| (if size == 0 { u32::MAX } else { size }, e.path()))
         })
         .max_by_key(|(size, _)| *size)
@@ -205,7 +205,7 @@ fn fallback_chain(url: &str, target: Option<u32>) -> Vec<String> {
         if base.contains("i.ytimg.com") {
             if let Some(pos) = QUALITIES.iter().position(|q| base.contains(q)) {
                 for lower in &QUALITIES[pos + 1..] {
-                    push(base.replace(QUALITIES[pos], lower));
+                    push(base.replace(QUALITIES[pos], *lower));
                 }
             }
         }
@@ -225,7 +225,7 @@ pub fn forget_texture(url: &str) {
     if let Some(dir) = DISK_DIR.get() {
         let prefix = format!("{}-", address_hash(url));
         if let Ok(read) = std::fs::read_dir(dir) {
-            for entry in read.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(&prefix)) {
+            for entry in read.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(prefix.as_str())) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }

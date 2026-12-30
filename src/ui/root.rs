@@ -956,6 +956,7 @@ impl AppRoot {
                 let http = self.core.net.client().http().clone();
                 let cache_dir = self.core.paths.cache_dir.clone();
                 let url_for_load = url.clone();
+                let accent_url = url.clone();
                 let handle = self.core.net.spawn(async move { crate::ui::cover_effects::get_dominant_color(http, cache_dir, url_for_load).await });
                 let weak = cx.weak_entity();
                 cx.spawn(async move |_this, cx| {
@@ -963,7 +964,7 @@ impl AppRoot {
                     let _ = weak.update(cx, |root, cx| {
                         root.accent_loading = None;
                         root.accent = accent;
-                        root.accent_url = Some(url);
+                        root.accent_url = Some(accent_url);
                         root.rebuild_theme(cx);
                     });
                 })
@@ -974,6 +975,7 @@ impl AppRoot {
                 let http = self.core.net.client().http().clone();
                 let cache_dir = self.core.paths.cache_dir.clone();
                 let url_for_blur = url.clone();
+                let blur_url_value = url.clone();
                 let handle = self.core.net.spawn(async move { crate::ui::cover_effects::get_blurred_cover(http, cache_dir, url_for_blur, dark).await });
                 let weak = cx.weak_entity();
                 cx.spawn(async move |_this, cx| {
@@ -981,7 +983,7 @@ impl AppRoot {
                     let _ = weak.update(cx, |root, cx| {
                         root.blur_loading = None;
                         root.blur_path = path;
-                        root.blur_url = Some(url);
+                        root.blur_url = Some(blur_url_value);
                         root.rebuild_theme(cx);
                     });
                 })
