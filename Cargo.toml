@@ -2,7 +2,7 @@
 name = "mixtapes"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 description = "A modern, Linux-first YouTube Music player"
 default-run = "mixtapes"
@@ -12,13 +12,11 @@ name = "mixtapes"
 path = "src/main.rs"
 
 [dependencies]
-# GNOME stack. gtk4 0.11, libadwaita 0.9 and gstreamer 0.25 all build on glib 0.22.
-# One glib major across the tree is what lets gst and gtk types cross freely.
-# Version floors: GTK 4.18, libadwaita 1.8, GStreamer 1.24 (GNOME 49 runtime).
-gtk = { package = "gtk4", version = "0.11", features = ["v4_18"] }
-adw = { package = "libadwaita", version = "0.9", features = ["v1_8"] }
+# GPUI: Zed's GPU-accelerated UI framework, consumed through the gpui-kit
+# facade (gpui + gpui-component + bundled Lucide icons + platform).
+gpui-kit = "1.2"
+# GStreamer 0.25 and its glib 0.22 bindings drive the audio engine only.
 glib = "0.22"
-gio = "0.22"
 gst = { package = "gstreamer", version = "0.25", features = ["v1_24"] }
 gst-audio = { package = "gstreamer-audio", version = "0.25", features = ["v1_24"] }
 
@@ -63,9 +61,6 @@ pinyin = { version = "0.11", default-features = false, features = ["with_tone"] 
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
-# Embedded sign-in page, like ui/login_webview.py. WebKitGTK 6.0 (GNOME 48 runtime ships 2.48).
-# Windows and macOS have no WebKitGTK; their sign-in windows are WebView2 and WKWebView.
-webkit6 = { version = "0.6", features = ["v2_44"] }
 
 [target.'cfg(not(windows))'.dependencies]
 # BotGuard in an embedded V8, for the PO tokens uploaded songs need. V8 has no
@@ -104,8 +99,6 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # the Dock reopen handler GTK lacks (macos.rs).
 objc2 = "0.6"
 block2 = "0.6"
-# GTlsBackend's default database, for the keychain's root certificates (macos.rs).
-gio = { version = "0.22", features = ["v2_60"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSData", "NSDictionary", "NSObject", "NSString", "NSValue"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFError", "CFURL"] }
 # The bundled Adwaita fonts, registered for the process (bootstrap.rs).
@@ -118,8 +111,6 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 mpris-server = { version = "0.10", features = ["tokio"] }
 
 [build-dependencies]
-# Compiles the GResource bundle (stylesheet and icons) in build.rs.
-glib-build-tools = "0.22"
 # The icon and file details in mixtapes.exe (windows/mixtapes.rc).
 embed-resource = "3"
 

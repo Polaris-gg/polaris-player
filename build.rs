@@ -53,12 +53,6 @@ fn compile_translations() {
 fn main() {
     compile_translations();
 
-    // The icons stay in the repository's assets folder, which the README and the
-    // Flatpak repo file link to, so there is one copy of each.
-    println!("cargo:rerun-if-changed=assets/icons");
-    println!("cargo:rerun-if-changed=resources");
-    glib_build_tools::compile_resources(&["resources", "assets/icons"], "resources/resources.gresource.xml", "mixtapes.gresource");
-
     // Room in the macOS binary's header for mac/bundle.sh, which rewrites every
     // library path to point into Mixtapes.app/Contents/Frameworks.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
