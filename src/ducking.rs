@@ -9,7 +9,7 @@ use std::time::Duration;
 use mpris_server::zbus::zvariant::OwnedValue;
 use mpris_server::zbus::{Connection, fdo};
 
-use crate::App;
+use crate::core::CoreRef;
 
 /// The pref behind the setting.
 pub const PREF: &str = "duck_for_other_players";
@@ -36,10 +36,10 @@ async fn other_player_playing(connection: &Connection) -> bool {
 }
 
 /// Watch for other players while the setting is on.
-pub fn start(ctx: &Rc<App>) {
+pub fn start(core: &CoreRef) {
     let (tx, rx) = async_channel::unbounded();
-    let paths = ctx.paths.clone();
-    ctx.net.spawn(async move {
+    let paths = core.paths.clone();
+    core.net.spawn(async move {
         let Ok(connection) = Connection::session().await else { return };
         let mut ducked = false;
         loop {
@@ -54,8 +54,8 @@ pub fn start(ctx: &Rc<App>) {
             }
         }
     });
-    let weak = Rc::downgrade(&ctx.player);
-    glib::spawn_future_local(async move {
+    let weak = Rc::downgrade(&core.player);
+    crate::tasks::spawn(async move {
         while let Ok(ducked) = rx.recv().await {
             let Some(player) = weak.upgrade() else { return };
             player.set_ducked(ducked);

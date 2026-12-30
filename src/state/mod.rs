@@ -433,7 +433,7 @@ mod tests {
         let (state, rx) = state();
         state.set_title("A".into());
         state.set_title("A".into());
-        assert_eq!(rx.try_recv(), Ok(PlayerEvent::Track));
+        assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Track));
         assert!(rx.try_recv().is_err());
     }
 
@@ -452,8 +452,8 @@ mod tests {
     fn explicit_events_carry_their_payload() {
         let (state, rx) = state();
         state.emit_track_error("id", "Title", "boom");
-        assert_eq!(rx.try_recv(), Ok(PlayerEvent::TrackError { video_id: "id".into(), title: "Title".into(), message: "boom".into() }));
+        assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::TrackError { video_id: "id".into(), title: "Title".into(), message: "boom".into() }));
         state.emit_seeked(12.5);
-        assert_eq!(rx.try_recv(), Ok(PlayerEvent::Seeked(12.5)));
+        assert_eq!(rx.try_recv().ok(), Some(PlayerEvent::Seeked(12.5)));
     }
 }

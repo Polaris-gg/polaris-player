@@ -1,271 +1,436 @@
-//! Port of ui/pages/discography.py: an artist's albums, singles or songs as
-//! a justified card grid that loads more as the user scrolls to the bottom.
+//! GPUI discography page: an artist's albums, singles, videos or songs as a
+//! wrapped card grid with title/artist filtering and a load/refresh path.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
-use gtk::{glib, prelude::*};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
-use crate::model::{ItemKind, MediaItem};
-use crate::net::playlists;
-use crate::ui::context::{NavRequest, UiContext};
-use crate::ui::context_menu::{MenuAction, Section, show_item_menu_with};
-use crate::ui::copy_to_clipboard;
-use crate::ui::widgets::card_grid::{CardGrid, CardList};
-use crate::ui::widgets::media_card::{CardOptions, MediaCard};
+use crate::core::CoreRef;
+use crate::model::{ItemKind, MediaItem, Track};
+use crate::queue::QueueSource;
+use crate::ui::components::{muted, pill_button, spinner, status_block};
+use crate::ui::cover::cover_art;
+use crate::ui::pages::artist::{activate_item, item_menu};
+use crate::ui::root::AppRoot;
+use crate::ui::theme::AppTheme;
 
-type TitleListener = Box<dyn Fn(&str)>;
+const CARD_SIZE: f32 = 150.0;
 
 pub struct DiscographyPage {
-    root: gtk::Box,
-    content_box: gtk::Box,
-    grid: CardGrid,
-    loading_wrap: gtk::Box,
-    cards: CardList,
-    compact: Rc<Cell<bool>>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    channel_id: String,
+    title: String,
+    browse_id: Option<String>,
+    params: Option<String>,
     items: RefCell<Vec<MediaItem>>,
-    is_loading: Cell<bool>,
+    filter: RefCell<String>,
+    loading: Cell<bool>,
+    error: RefCell<Option<String>>,
+    generation: Cell<u64>,
     has_more: Cell<bool>,
-    channel_id: RefCell<String>,
-    title: RefCell<String>,
-    browse_id: RefCell<Option<String>>,
-    params: RefCell<Option<String>>,
-    on_title: RefCell<Option<TitleListener>>,
-    ctx: Rc<UiContext>,
 }
 
 impl DiscographyPage {
-    pub fn new(ctx: Rc<UiContext>) -> Rc<Self> {
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vscrollbar_policy(gtk::PolicyType::Automatic).vexpand(true).build();
-        crate::ui::suppress_hover_while_scrolling(&scrolled);
-        let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).margin_top(24).margin_bottom(24).margin_start(24).margin_end(24).build();
-        let grid = CardGrid::new();
-        grid.set_valign(gtk::Align::Start);
-        content_box.append(&grid);
-        let loading_wrap = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).valign(gtk::Align::Center).halign(gtk::Align::Center).margin_top(32).margin_bottom(32).visible(false).build();
-        let spinner = adw::Spinner::builder().halign(gtk::Align::Center).build();
-        spinner.set_size_request(48, 48);
-        loading_wrap.append(&spinner);
-        content_box.append(&loading_wrap);
-        let clamp = adw::Clamp::builder().maximum_size(1024).tightening_threshold(600).child(&content_box).build();
-        scrolled.set_child(Some(&clamp));
-        root.append(&scrolled);
-
-        let page = Rc::new(Self {
+    pub fn new(
+        core: CoreRef,
+        root: Entity<AppRoot>,
+        channel_id: String,
+        title: String,
+        browse_id: Option<String>,
+        params: Option<String>,
+        initial: Vec<MediaItem>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut page = Self {
+            core,
             root,
-            content_box,
-            grid,
-            loading_wrap,
-            cards: Rc::new(RefCell::new(Vec::new())),
-            compact: Rc::new(Cell::new(false)),
-            items: RefCell::new(Vec::new()),
-            is_loading: Cell::new(false),
+            channel_id,
+            title,
+            browse_id,
+            params,
+            items: RefCell::new(initial),
+            filter: RefCell::new(String::new()),
+            loading: Cell::new(false),
+            error: RefCell::new(None),
+            generation: Cell::new(0),
             has_more: Cell::new(true),
-            channel_id: RefCell::new(String::new()),
-            title: RefCell::new(String::new()),
-            browse_id: RefCell::new(None),
-            params: RefCell::new(None),
-            on_title: RefCell::new(None),
-            ctx,
-        });
-        page.grid.set_cards(&page.cards, page.compact.clone());
-        let weak = Rc::downgrade(&page);
-        scrolled.vadjustment().connect_value_changed(move |adj| {
-            let Some(p) = weak.upgrade() else { return };
-            if p.is_loading.get() || !p.has_more.get() {
-                return;
-            }
-            if adj.upper() - (adj.value() + adj.page_size()) < 200.0 {
-                p.load_more();
-            }
-        });
-        let weak = Rc::downgrade(&page);
-        page.ctx.on_compact(move |compact| match weak.upgrade() {
-            Some(p) => {
-                p.set_compact_mode(compact);
-                true
-            }
-            None => false,
-        });
+        };
+        page.refresh(cx);
         page
     }
 
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        *self.filter.borrow_mut() = text.to_owned();
+        cx.notify();
     }
 
-    /// The window sets its title from this, like the header-title-changed signal.
-    pub fn set_on_header_title(&self, f: impl Fn(&str) + 'static) {
-        self.on_title.replace(Some(Box::new(f)));
-    }
-
-    fn emit_title(&self, title: &str) {
-        if let Some(f) = self.on_title.borrow().as_ref() {
-            f(title);
-        }
-    }
-
-    pub fn set_compact_mode(&self, compact: bool) {
-        self.compact.set(compact);
-        if compact {
-            self.root.add_css_class("compact");
-            self.content_box.set_spacing(12);
-            self.content_box.set_margin_start(12);
-            self.content_box.set_margin_end(12);
-        } else {
-            self.root.remove_css_class("compact");
-            self.content_box.set_spacing(16);
-            self.content_box.set_margin_start(24);
-            self.content_box.set_margin_end(24);
-        }
-        for card in self.cards.borrow().iter() {
-            card.set_compact(compact);
-        }
-    }
-
-    pub fn load_discography(self: &Rc<Self>, channel_id: &str, title: &str, browse_id: Option<&str>, params: Option<&str>, initial_items: Vec<MediaItem>) {
-        self.channel_id.replace(channel_id.to_owned());
-        self.title.replace(title.to_owned());
-        self.browse_id.replace(browse_id.map(str::to_owned));
-        self.params.replace(params.map(str::to_owned));
-        self.items.borrow_mut().clear();
-        self.grid.remove_all();
-        self.cards.borrow_mut().clear();
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.loading.set(true);
+        self.error.replace(None);
         self.has_more.set(true);
-        if !initial_items.is_empty() {
-            self.items.borrow_mut().extend(initial_items.iter().cloned());
-            self.render_items(&initial_items);
-        }
-        self.emit_title(title);
-        self.load_more();
-    }
-
-    /// Hide cards whose title does not contain the query.
-    pub fn filter_content(&self, text: &str) {
-        let query = text.trim().to_lowercase();
-        for card in self.cards.borrow().iter() {
-            let title = card.item().title.to_lowercase();
-            card.widget().set_visible(query.is_empty() || title.contains(&query));
-        }
-    }
-
-    fn load_more(self: &Rc<Self>) {
-        if self.is_loading.get() || !self.has_more.get() {
-            return;
-        }
-        self.is_loading.set(true);
-        self.loading_wrap.set_visible(true);
-        let api = self.ctx.net.client().api();
-        let http = self.ctx.net.client().http().clone();
-        let browse_id = self.browse_id.borrow().clone();
-        let params = self.params.borrow().clone();
-        let title = self.title.borrow().clone();
-        let handle = self.ctx.net.spawn(async move {
-            let mut has_more = true;
-            let items: Vec<MediaItem> = match (browse_id, params) {
-                (Some(_), _) if title.contains("Top Songs") => Vec::new(),
-                (Some(b), Some(p)) => {
-                    has_more = false;
-                    let items = playlists::artist_albums(&api, &b, Some(&p), None).await.unwrap_or_default();
-                    if items.is_empty() {
-                        // A list whose token only answers the visitor it was made for. The page is titled "Artist - Section".
+        cx.notify();
+        let api = self.core.net.client().api();
+        let http = self.core.net.client().http().clone();
+        let channel_id = self.channel_id.clone();
+        let title = self.title.clone();
+        let browse_id = self.browse_id.clone();
+        let params = self.params.clone();
+        let handle = self.core.net.spawn(async move {
+            let result: Result<Vec<MediaItem>, crate::net::ytmusic::NetError> = match (browse_id, params) {
+                (Some(browse), Some(section_params)) => {
+                    let first = crate::net::playlists::artist_albums(
+                        &api,
+                        &browse,
+                        Some(&section_params),
+                        None,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    if first.is_empty() {
                         let section = title.rsplit(" - ").next().unwrap_or(&title);
-                        playlists::channel_grid_as_visitor(&http, &b, section).await.unwrap_or_else(|err| {
-                            tracing::warn!(%err, "channel list did not load");
-                            Vec::new()
-                        })
+                        crate::net::playlists::channel_grid_as_visitor(&http, &browse, section).await
                     } else {
-                        items
+                        Ok(first)
                     }
                 }
-                (Some(b), None) => {
-                    has_more = false;
-                    match playlists::get_playlist(&api, &b, None).await {
-                        Ok(pl) => pl.tracks.iter().map(|t| MediaItem { kind: ItemKind::Song, id: t.video_id.0.clone(), title: t.title.clone(), artists: t.artists.clone(), album: t.album.clone(), thumb: t.thumb.clone(), duration_seconds: t.duration_seconds, explicit: t.is_explicit, ..MediaItem::default() }).collect(),
-                        Err(_) => playlists::raw_parse_channel_content(&api, &b, None).await.unwrap_or_default(),
+                (Some(browse), None) => {
+                    match crate::net::playlists::get_playlist(&api, &browse, None).await {
+                        Ok(details) => Ok(details.tracks.into_iter().map(track_item).collect()),
+                        Err(_) => {
+                            crate::net::playlists::raw_parse_channel_content(&api, &browse, None).await
+                        }
                     }
                 }
-                _ => Vec::new(),
+                (None, section_params) => {
+                    if channel_id.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        match section_params {
+                            Some(section_params) => {
+                                crate::net::playlists::artist_albums(
+                                    &api,
+                                    &channel_id,
+                                    Some(&section_params),
+                                    None,
+                                )
+                                .await
+                            }
+                            None => {
+                                crate::net::playlists::raw_parse_channel_content(
+                                    &api,
+                                    &channel_id,
+                                    None,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                }
             };
-            let mut items = items;
-            crate::net::artist::newest_first(&mut items);
-            (items, has_more)
+            result.map(|mut items| {
+                crate::net::artist::newest_first(&mut items);
+                items
+            })
         });
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let Some(page) = weak.upgrade() else { return };
-            match handle.await {
-                Ok((new_items, has_more)) => {
-                    if !new_items.is_empty() {
-                        let existing: std::collections::HashSet<String> = page.items.borrow().iter().map(|i| i.id.clone()).collect();
-                        let filtered: Vec<MediaItem> = new_items.into_iter().filter(|i| !existing.contains(&i.id)).collect();
-                        page.items.borrow_mut().extend(filtered.iter().cloned());
-                        page.render_items(&filtered);
-                    } else {
-                        page.has_more.set(false);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation.get() != generation {
+                    return;
+                }
+                this.loading.set(false);
+                match outcome {
+                    Ok(Ok(items)) => {
+                        let has_existing = !this.items.borrow().is_empty();
+                        if !items.is_empty() || !has_existing {
+                            *this.items.borrow_mut() = items;
+                        }
+                        this.has_more.set(false);
+                        this.error.replace(None);
                     }
-                    if !has_more {
-                        page.has_more.set(false);
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "discography load failed");
+                        this.has_more.set(false);
+                        if this.items.borrow().is_empty() {
+                            this.error.replace(Some(err.to_string()));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "discography task failed");
+                        this.has_more.set(false);
+                        if this.items.borrow().is_empty() {
+                            this.error.replace(Some(err.to_string()));
+                        }
                     }
                 }
-                Err(_) => tracing::warn!("discography load failed"),
-            }
-            page.is_loading.set(false);
-            page.loading_wrap.set_visible(false);
-        });
-    }
-
-    fn render_items(self: &Rc<Self>, items: &[MediaItem]) {
-        for item in items {
-            let card = MediaCard::new(&self.ctx, item.clone(), CardOptions { title_lines: 1, ..CardOptions::default() });
-            let weak = Rc::downgrade(self);
-            card.connect_clicked(move |item| {
-                if let Some(p) = weak.upgrade() {
-                    p.activate(item);
-                }
+                cx.notify();
             });
-            let weak = Rc::downgrade(self);
-            let widget = card.widget().clone();
-            let item_c = item.clone();
-            let open = Rc::new(move |x: f64, y: f64| {
-                if let Some(p) = weak.upgrade() {
-                    p.on_grid_right_click(&widget, x, y, &item_c);
-                }
-            });
-            let right = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
-            let o = open.clone();
-            right.connect_pressed(move |_, _, x, y| o(x, y));
-            card.widget().add_controller(right);
-            let long = gtk::GestureLongPress::new();
-            long.connect_pressed(move |_, x, y| open(x, y));
-            card.widget().add_controller(long);
-            self.grid.append(card.widget());
-            self.cards.borrow_mut().push(card);
-        }
+        })
+        .detach();
     }
 
-    /// Port of _activate_item_data: browse ids open a page, videos play.
-    fn activate(&self, item: &MediaItem) {
-        match item.kind {
-            ItemKind::Song | ItemKind::Video => {
-                if let Some(track) = item.to_track() {
-                    self.ctx.player.play_tracks(vec![track], 0, false, crate::queue::QueueSource::shelf(&self.title.borrow()), false);
-                }
-            }
-            ItemKind::Album => self.ctx.nav.go(NavRequest::Album { id: item.id.clone(), title: item.title.clone(), thumb: item.thumb.clone() }),
-            ItemKind::Artist => self.ctx.nav.go(NavRequest::Artist { id: Some(item.id.clone()), name: item.title.clone() }),
-            ItemKind::Playlist => self.ctx.nav.go(NavRequest::Playlist { id: item.id.clone(), title: item.title.clone(), thumb: item.thumb.clone() }),
-        }
+    fn render_card(
+        &self,
+        item: &MediaItem,
+        index: usize,
+        source: Option<QueueSource>,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = item.shown_title();
+        let detail = item.detail();
+        let cover = cover_art(
+            &self.core.cover,
+            item.thumb.as_deref().unwrap_or(""),
+            &item.id,
+            CARD_SIZE,
+            8.0,
+            theme.card_bg,
+            theme.dim_fg,
+        );
+        let click_item = item.clone();
+        let click_source = source.clone();
+        let menu_item = item.clone();
+        let menu_source = source;
+        let menu_core = self.core.clone();
+        let menu_root = self.root.clone();
+        let hover = theme.hover;
+        let card = div()
+            .id(format!("discography-card-{index}-{}", item.id))
+            .w(px(CARD_SIZE))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(4.0))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let item = click_item.clone();
+                let source = click_source.clone();
+                activate_item(&this.core, &this.root, &item, source, cx);
+            }))
+            .child(cover)
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.dim_fg)
+                    .child(detail),
+            );
+        card.context_menu(move |menu, _window, _cx| {
+            item_menu(
+                menu,
+                menu_core.clone(),
+                menu_root.clone(),
+                menu_item.clone(),
+                menu_source.clone(),
+            )
+        })
+        .into_any_element()
     }
+}
 
-    fn on_grid_right_click(&self, widget: &gtk::Button, x: f64, y: f64, item: &MediaItem) {
-        let data = item.clone();
-        let extras = vec![MenuAction::new(&tr!("Copy JSON (Debug)"), Section::Clipboard, move || {
-            if let Ok(text) = serde_json::to_string_pretty(&data) {
-                copy_to_clipboard(&text);
+impl Render for DiscographyPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::ui::theme::theme_for(cx);
+        let query = self.filter.borrow().trim().to_lowercase();
+        let total = self.items.borrow().len();
+        let items: Vec<MediaItem> = {
+            let all = self.items.borrow();
+            if query.is_empty() {
+                all.clone()
+            } else {
+                all.iter()
+                    .filter(|item| {
+                        item.title.to_lowercase().contains(&query)
+                            || item.artists_text().to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect()
             }
-        })];
-        show_item_menu_with(widget, x, y, item, &self.ctx, extras);
+        };
+        let loading = self.loading.get();
+        let error = self.error.borrow().clone();
+        let mut content = v_flex().w_full().gap(px(18.0));
+        let mut heading = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(24.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(self.title.clone()),
+            );
+        if total > 0 {
+            heading = heading.child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.0))
+                    .text_color(theme.dim_fg)
+                    .child(trn!("{n} item", "{n} items", total)),
+            );
+        }
+        content = content.child(heading);
+        let body: AnyElement = if total == 0 {
+            if loading {
+                div()
+                    .w_full()
+                    .h(px(360.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(spinner(&theme))
+                            .child(muted(tr!("Loading releases…"), 13.0, &theme)),
+                    )
+                    .into_any_element()
+            } else if let Some(error) = error {
+                let retry = pill_button(
+                    "discography-retry",
+                    tr!("Retry"),
+                    Some(IconName::RefreshCw),
+                    &theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx)),
+                )
+                .into_any_element();
+                div()
+                    .w_full()
+                    .child(status_block(
+                        IconName::TriangleAlert,
+                        tr!("Couldn't load this list"),
+                        error,
+                        &theme,
+                        Some(retry),
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .child(status_block(
+                        IconName::Search,
+                        tr!("No results"),
+                        tr!("Nothing was found in this section."),
+                        &theme,
+                        None,
+                    ))
+                    .into_any_element()
+            }
+        } else if items.is_empty() {
+            div()
+                .w_full()
+                .child(status_block(
+                    IconName::Search,
+                    tr!("No matches"),
+                    tr!("Nothing here matches your filter."),
+                    &theme,
+                    None,
+                ))
+                .into_any_element()
+        } else {
+            let source = QueueSource::shelf(&self.title);
+            let mut grid = div()
+                .id("discography-grid")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.0));
+            for (index, item) in items.iter().enumerate() {
+                grid = grid.child(self.render_card(item, index, source.clone(), &theme, cx));
+            }
+            let mut wrapper = v_flex().w_full().gap(px(16.0)).child(grid);
+            if loading {
+                wrapper = wrapper.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(spinner(&theme))
+                        .child(muted(tr!("Loading..."), 13.0, &theme)),
+                );
+            } else if self.has_more.get() {
+                wrapper = wrapper.child(
+                    h_flex().w_full().justify_center().child(pill_button(
+                        "discography-load-more",
+                        tr!("Load More"),
+                        None,
+                        &theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx)),
+                    )),
+                );
+            }
+            wrapper.into_any_element()
+        };
+        content = content.child(body);
+        div()
+            .id("discography-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(theme.view_bg)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1200.0))
+                    .mx_auto()
+                    .px(px(24.0))
+                    .py(px(24.0))
+                    .child(content),
+            )
+    }
+}
+
+fn track_item(track: Track) -> MediaItem {
+    let Track {
+        video_id,
+        title,
+        artists,
+        album,
+        thumb,
+        duration_seconds,
+        like_status,
+        is_explicit,
+        is_live,
+        ..
+    } = track;
+    MediaItem {
+        kind: ItemKind::Song,
+        id: video_id.0,
+        title,
+        artists,
+        album,
+        thumb,
+        duration_seconds,
+        explicit: is_explicit,
+        is_live,
+        like_status: Some(like_status),
+        ..MediaItem::default()
     }
 }

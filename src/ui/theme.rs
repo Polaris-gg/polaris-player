@@ -5,9 +5,9 @@
 //! surfaces, and a blurred cover backdrop. The values also feed gpui-component's
 //! `Theme` so its widgets blend in.
 
-use std::sync::Arc;
+use std::path::PathBuf;
 
-use gpui::{px, App, Hsla, Image, Rgba};
+use gpui::{px, App, Hsla, Rgba};
 use gpui_kit::component::{ActiveTheme as _, Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{rgb, Global};
 
@@ -44,8 +44,8 @@ pub struct AppTheme {
     pub playing_bg: Hsla,
     pub playing_fg: Hsla,
     pub ring: Hsla,
-    /// Blurred cover image when the blurred background pref is on and ready.
-    pub blurred: Option<Arc<Image>>,
+    /// Blurred cover image file when the blurred background pref is on and ready.
+    pub blurred: Option<PathBuf>,
     /// Whether panels should be translucent over the blurred backdrop.
     pub blur_active: bool,
     /// Whether surfaces carry the dynamic accent tint.
@@ -92,7 +92,7 @@ impl AppTheme {
     /// Build a theme from the colour scheme, an optional cover accent and an
     /// optional blurred backdrop. `accent` is already filtered by the caller
     /// (`dynamic_accent` pref and a cover colour that passed `pick_accent`).
-    pub fn build(dark: bool, accent: Option<Rgb>, blurred: Option<Arc<Image>>, blur_active: bool, tinted: bool) -> Self {
+    pub fn build(dark: bool, accent: Option<Rgb>, blurred: Option<PathBuf>, blur_active: bool, tinted: bool) -> Self {
         let base = |d: &str, l: &str| hex(if dark { d } else { l });
 
         let default_solid = base(DARK_ACCENT, LIGHT_ACCENT);

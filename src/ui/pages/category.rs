@@ -1,309 +1,377 @@
-//! Port of ui/pages/category.py: the carousels behind one mood or genre pill.
-//! Song shelves become boxed lists that show five rows until View All opens
-//! the rest; everything else becomes a card strip.
+//! Category page: the carousels behind one mood or genre pill. Song shelves
+//! become boxed lists that show five rows until View All opens the rest;
+//! everything else becomes a horizontal card strip.
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
-use gtk::{glib, prelude::*};
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
+use crate::core::CoreRef;
 use crate::model::MediaItem;
+use crate::net::browse::Browse;
 use crate::net::explore::{self, CategorySection};
-use crate::ui::context::UiContext;
-use crate::ui::context_menu::{MenuAction, Section, show_item_menu_with};
-use crate::ui::copy_to_clipboard;
-use crate::ui::pages::activate_item;
-use crate::ui::widgets::media_card::{CardOptions, MediaCard, STRIP_SPACING, STRIP_SPACING_COMPACT};
-use crate::ui::widgets::scroll_box::HorizontalScrollBox;
-use crate::ui::widgets::song_row::SongRow;
+use crate::state::PlayerEvent;
+use crate::ui::components::{muted, secondary_pill, spinner, status_block};
+use crate::ui::pages::home::{
+    activate_item, effective_like_status, item_context_menu, item_menu_button, like_button_el,
+    list_row, media_card, playable_pool, toggle_like,
+};
+use crate::ui::root::AppRoot;
+use crate::ui::theme::{theme_for, AppTheme};
 
-/// Rows a song shelf shows before View All.
 const SONG_PREVIEW: usize = 5;
-/// What View All raises that limit to.
 const SONG_ALL: usize = 1000;
-/// How far the page scrolls before the header takes over the title.
-const TITLE_HANDOVER: f64 = 50.0;
-
-type TitleListener = Box<dyn Fn(&str)>;
 
 pub struct CategoryPage {
-    root: gtk::Box,
-    content_box: gtk::Box,
-    title_label: gtk::Label,
-    loading_wrap: gtk::Box,
-    ctx: Rc<UiContext>,
-    params: RefCell<String>,
-    title: RefCell<String>,
-    is_loading: Cell<bool>,
-    /// How many rows each song shelf shows, raised by that shelf's View All.
-    section_limits: RefCell<HashMap<String, usize>>,
-    sections: RefCell<Vec<CategorySection>>,
-    cards: RefCell<Vec<Rc<MediaCard>>>,
-    strips: RefCell<Vec<gtk::Box>>,
-    scrollers: RefCell<Vec<Rc<HorizontalScrollBox>>>,
-    rows: RefCell<Vec<Rc<SongRow>>>,
-    on_title: RefCell<Option<TitleListener>>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    title: String,
+    params: String,
+    sections: Vec<CategorySection>,
+    loading: bool,
+    error: Option<String>,
+    generation: u64,
+    section_limits: HashMap<String, usize>,
+    _subs: Vec<Subscription>,
 }
 
 impl CategoryPage {
-    pub fn new(ctx: Rc<UiContext>) -> Rc<Self> {
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vscrollbar_policy(gtk::PolicyType::Automatic).vexpand(true).build();
-        crate::ui::suppress_hover_while_scrolling(&scrolled);
-
-        let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(32).margin_top(24).margin_bottom(24).margin_start(16).margin_end(16).build();
-        let title_label = gtk::Label::builder().css_classes(["title-1"]).halign(gtk::Align::Start).margin_bottom(16).build();
-        content_box.append(&title_label);
-
-        let loading_wrap = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).valign(gtk::Align::Center).halign(gtk::Align::Center).margin_top(32).margin_bottom(32).visible(false).build();
-        let spinner = adw::Spinner::builder().halign(gtk::Align::Center).build();
-        spinner.set_size_request(48, 48);
-        loading_wrap.append(&spinner);
-        content_box.append(&loading_wrap);
-
-        let clamp = adw::Clamp::builder().maximum_size(1024).tightening_threshold(600).child(&content_box).build();
-        scrolled.set_child(Some(&clamp));
-        root.append(&scrolled);
-
-        let page = Rc::new(Self {
+    pub fn new(core: CoreRef, root: Entity<AppRoot>, title: String, params: String, cx: &mut Context<Self>) -> Self {
+        let hub = core.hub.clone();
+        let sub = cx.subscribe(&hub, |this: &mut Self, _hub, event: &PlayerEvent, cx| match event {
+            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted => cx.notify(),
+            _ => {}
+        });
+        let mut page = Self {
+            core,
             root,
-            content_box,
-            title_label,
-            loading_wrap,
-            ctx,
-            params: RefCell::new(String::new()),
-            title: RefCell::new(String::new()),
-            is_loading: Cell::new(false),
-            section_limits: RefCell::new(HashMap::new()),
-            sections: RefCell::new(Vec::new()),
-            cards: RefCell::new(Vec::new()),
-            strips: RefCell::new(Vec::new()),
-            scrollers: RefCell::new(Vec::new()),
-            rows: RefCell::new(Vec::new()),
-            on_title: RefCell::new(None),
-        });
-
-        // Past the first scroll the page title moves into the header bar.
-        let weak = Rc::downgrade(&page);
-        scrolled.vadjustment().connect_value_changed(move |adj| {
-            let Some(p) = weak.upgrade() else { return };
-            let title = p.title.borrow().clone();
-            p.emit_title(if adj.value() > TITLE_HANDOVER { &title } else { "" });
-        });
-        let weak = Rc::downgrade(&page);
-        page.ctx.on_compact(move |compact| match weak.upgrade() {
-            Some(p) => {
-                p.set_compact_mode(compact);
-                true
-            }
-            None => false,
-        });
+            title,
+            params,
+            sections: Vec::new(),
+            loading: false,
+            error: None,
+            generation: 0,
+            section_limits: HashMap::new(),
+            _subs: vec![sub],
+        };
+        page.refresh(cx);
         page
     }
 
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
-    }
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let my_gen = self.generation;
+        self.loading = true;
+        self.error = None;
+        self.sections.clear();
+        self.section_limits.clear();
+        cx.notify();
 
-    /// The window sets its title from this, like the header-title-changed signal.
-    pub fn set_on_header_title(&self, f: impl Fn(&str) + 'static) {
-        self.on_title.replace(Some(Box::new(f)));
-    }
-
-    fn emit_title(&self, title: &str) {
-        if let Some(f) = self.on_title.borrow().as_ref() {
-            f(title);
-        }
-    }
-
-    pub fn set_compact_mode(&self, compact: bool) {
-        if compact {
-            self.root.add_css_class("compact");
-            self.content_box.set_spacing(16);
-        } else {
-            self.root.remove_css_class("compact");
-            self.content_box.set_spacing(32);
-        }
-        for strip in self.strips.borrow().iter() {
-            strip.set_spacing(if compact { STRIP_SPACING_COMPACT } else { STRIP_SPACING });
-        }
-        for card in self.cards.borrow().iter() {
-            card.set_compact(compact);
-        }
-    }
-
-    pub fn load_category(self: &Rc<Self>, params: &str, title: &str) {
-        self.params.replace(params.to_owned());
-        self.title.replace(title.to_owned());
-        self.title_label.set_label(title);
-        self.section_limits.borrow_mut().clear();
-        self.clear_sections();
-        self.emit_title(title);
-
-        if self.is_loading.replace(true) {
+        if !self.core.online.is_online() {
+            self.loading = false;
+            self.error = Some("offline".to_owned());
+            cx.notify();
             return;
         }
-        self.loading_wrap.set_visible(true);
-        let api = self.ctx.net.client().api();
-        let labels = self.ctx.net.client().localized_api();
-        let params = params.to_owned();
-        let handle = self.ctx.net.spawn(async move {
+
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let labels: Option<Arc<dyn Browse>> = self.core.net.client().localized_api().map(|api| api as Arc<dyn Browse>);
+        let params = self.params.clone();
+        let handle = self.core.net.spawn(async move {
             if params == explore::PODCASTS_KEY {
-                return explore::get_podcasts_page(&api).await;
+                return explore::get_podcasts_page(&*api).await;
             }
             match labels {
-                Some(labels) => explore::get_localized_category_page(&api, &labels, &params).await,
-                None => explore::get_category_page(&api, &params).await,
+                Some(labels) => explore::get_localized_category_page(&*api, &*labels, &params).await,
+                None => explore::get_category_page(&*api, &params).await,
             }
         });
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        cx.spawn(async move |this, cx| {
             let outcome = handle.await;
-            let Some(page) = weak.upgrade() else { return };
-            page.is_loading.set(false);
-            page.loading_wrap.set_visible(false);
-            match outcome {
-                Ok(Ok(sections)) => {
-                    page.sections.replace(sections);
-                    page.render_sections();
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != my_gen {
+                    return;
                 }
-                Ok(Err(err)) => tracing::warn!(%err, "category page failed"),
-                Err(_) => {}
-            }
-        });
-    }
-
-    /// Everything but the title and the spinner, which the page keeps.
-    fn clear_sections(&self) {
-        let mut child = self.content_box.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if widget != self.title_label.clone().upcast::<gtk::Widget>() && widget != self.loading_wrap.clone().upcast::<gtk::Widget>() {
-                self.content_box.remove(&widget);
-            }
-        }
-        self.cards.borrow_mut().clear();
-        self.strips.borrow_mut().clear();
-        self.scrollers.borrow_mut().clear();
-        self.rows.borrow_mut().clear();
-    }
-
-    fn render_sections(self: &Rc<Self>) {
-        self.clear_sections();
-        for section in self.sections.borrow().iter() {
-            // The catalog first, then YouTube's own wording. A shelf of other playlists than the English one has neither.
-            let title = crate::i18n::translated(&section.title).or_else(|| section.shown_title.clone()).unwrap_or_else(|| section.title.clone());
-            let title = title.as_str();
-            if is_song_section(section) {
-                self.add_songs_list(title, &section.items);
-            } else {
-                self.add_carousel(title, &section.items);
-            }
-        }
-        self.set_compact_mode(self.ctx.compact.get());
-    }
-
-    fn add_carousel(self: &Rc<Self>, title: &str, items: &[MediaItem]) {
-        if items.is_empty() {
-            return;
-        }
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).build();
-        section.append(&heading(title));
-        let scroll_box = HorizontalScrollBox::new();
-        let compact = self.ctx.compact.get();
-        let strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(if compact { STRIP_SPACING_COMPACT } else { STRIP_SPACING }).build();
-        let pool: Vec<MediaItem> = items.iter().filter(|i| i.kind.is_playable()).cloned().collect();
-        for item in items {
-            let card = MediaCard::new(&self.ctx, item.clone(), CardOptions { title_lines: 1, ..CardOptions::default() });
-            let ctx = self.ctx.clone();
-            let (pool_c, shelf) = (pool.clone(), title.to_owned());
-            card.connect_clicked(move |item| activate_item(&ctx, item, &pool_c, &shelf));
-            self.attach_card_menu(card.widget(), item);
-            strip.append(card.widget());
-            self.cards.borrow_mut().push(card);
-        }
-        scroll_box.set_content(&strip);
-        section.append(scroll_box.widget());
-        self.content_box.append(&section);
-        self.strips.borrow_mut().push(strip);
-        self.scrollers.borrow_mut().push(scroll_box);
-    }
-
-    fn add_songs_list(self: &Rc<Self>, title: &str, items: &[MediaItem]) {
-        if items.is_empty() {
-            return;
-        }
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        let label = heading(title);
-        label.set_margin_bottom(8);
-        section.append(&label);
-
-        let limit = self.section_limits.borrow().get(title).copied().unwrap_or(SONG_PREVIEW);
-        let showing = &items[..items.len().min(limit)];
-        let list = gtk::ListBox::builder().css_classes(["boxed-list", "songs-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let pool: Vec<MediaItem> = showing.iter().filter(|i| i.kind.is_playable()).cloned().collect();
-        for item in showing {
-            let row = SongRow::new(self.ctx.clone());
-            row.set_search_style(true);
-            row.set_plain_subtitle(Some(plain_subtitle(item)));
-            row.bind(item, None);
-            list.append(row.widget());
-            self.rows.borrow_mut().push(row);
-        }
-        let ctx = self.ctx.clone();
-        let (shown, shelf) = (showing.to_vec(), title.to_owned());
-        list.connect_row_activated(move |_, row| {
-            if let Some(item) = shown.get(row.index().max(0) as usize) {
-                activate_item(&ctx, item, &pool, &shelf);
-            }
-        });
-        section.append(&list);
-
-        if items.len() > limit {
-            let button = gtk::Button::builder().label(tr!("View All")).css_classes(["pill"]).halign(gtk::Align::Center).margin_top(12).build();
-            let weak = Rc::downgrade(self);
-            let title = title.to_owned();
-            button.connect_clicked(move |_| {
-                if let Some(page) = weak.upgrade() {
-                    page.section_limits.borrow_mut().insert(title.clone(), SONG_ALL);
-                    page.render_sections();
+                this.loading = false;
+                match outcome {
+                    Ok(Ok(sections)) => {
+                        this.sections = sections;
+                        this.error = None;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "category page failed");
+                        this.error = Some("error".to_owned());
+                    }
+                    Err(_) => {
+                        this.error = Some("error".to_owned());
+                    }
                 }
+                cx.notify();
             });
-            let button_box = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).halign(gtk::Align::Center).build();
-            button_box.append(&button);
-            section.append(&button_box);
-        }
-        self.content_box.append(&section);
+        })
+        .detach();
     }
 
-    /// Card menu with the Copy JSON entry on_grid_right_click added.
-    fn attach_card_menu(self: &Rc<Self>, widget: &gtk::Button, item: &MediaItem) {
-        let ctx = self.ctx.clone();
-        let button = widget.clone();
-        let item = item.clone();
-        let open = Rc::new(move |x: f64, y: f64| {
-            let data = item.clone();
-            let extras = vec![MenuAction::new(&tr!("Copy JSON (Debug)"), Section::Clipboard, move || {
-                if let Ok(text) = serde_json::to_string_pretty(&data) {
-                    copy_to_clipboard(&text);
-                }
-            })];
-            show_item_menu_with(&button, x, y, &item, &ctx, extras);
-        });
-        let right = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
-        let o = open.clone();
-        right.connect_released(move |_, _, x, y| o(x, y));
-        widget.add_controller(right);
-        let long = gtk::GestureLongPress::new();
-        long.connect_pressed(move |_, x, y| open(x, y));
-        widget.add_controller(long);
+    fn retry_action(&self, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        secondary_pill(
+            "category-retry",
+            Some(tr!("Retry")),
+            Some(IconName::RefreshCw),
+            theme,
+            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.refresh(cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_content(&self, compact: bool, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let gap = if compact { 16.0 } else { 32.0 };
+        let side = if compact { 12.0 } else { 16.0 };
+        let mut content = div()
+            .w_full()
+            .max_w(px(1024.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .px(px(side))
+            .py(px(24.0))
+            .child(
+                div()
+                    .text_size(px(28.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(self.title.clone()),
+            );
+        for (idx, section) in self.sections.iter().enumerate() {
+            if section.items.is_empty() {
+                continue;
+            }
+            let title = crate::i18n::translated(&section.title)
+                .or_else(|| section.shown_title.clone())
+                .unwrap_or_else(|| section.title.clone());
+            if is_song_section(section) {
+                content = content.child(self.song_section(idx, section, &title, compact, theme, cx));
+            } else {
+                content = content.child(self.carousel_section(idx, section, &title, compact, theme, cx));
+            }
+        }
+        div()
+            .id("category-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().w_full().flex().justify_center().child(content))
+            .into_any_element()
+    }
+
+    fn song_section(
+        &self,
+        idx: usize,
+        section: &CategorySection,
+        title: &str,
+        _compact: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = section.title.clone();
+        let limit = self.section_limits.get(&key).copied().unwrap_or(SONG_PREVIEW);
+        let showing: Vec<MediaItem> = section.items.iter().take(limit).cloned().collect();
+        let pool = playable_pool(&showing);
+        let mut section_box = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title.to_owned()),
+            );
+        let mut list = div()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (row_idx, item) in showing.iter().enumerate() {
+            if row_idx > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(theme.border));
+            }
+            let item_c = item.clone();
+            let pool_c = pool.clone();
+            let shelf_c = title.to_owned();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                activate_item(&this.core, &this.root, &item_c, &pool_c, &shelf_c, cx);
+                cx.notify();
+            });
+            let menu = item_context_menu(&self.core, &self.root, item, &pool, title, None, false);
+            let subtitle = plain_subtitle(item);
+            let playable = item.kind.is_playable();
+            let like = if playable {
+                let status = effective_like_status(&self.core, item);
+                let like_item = item.clone();
+                let like_click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    toggle_like(&this.core, &like_item);
+                    cx.notify();
+                });
+                Some(like_button_el(format!("category-like-{idx}-{row_idx}"), status, theme, like_click))
+            } else {
+                None
+            };
+            let menu_button = if item.id.is_empty() {
+                None
+            } else {
+                Some(item_menu_button(
+                    format!("category-menu-{idx}-{row_idx}"),
+                    &self.core,
+                    &self.root,
+                    item,
+                    &pool,
+                    title,
+                    None,
+                    false,
+                    theme,
+                ))
+            };
+            list = list.child(list_row(
+                &self.core,
+                item,
+                &subtitle,
+                false,
+                false,
+                theme,
+                format!("category-row-{idx}-{row_idx}-{}", item.id),
+                click,
+                menu,
+                like,
+                menu_button,
+            ));
+        }
+        section_box = section_box.child(list);
+        if section.items.len() > limit {
+            let key_c = key.clone();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.section_limits.insert(key_c.clone(), SONG_ALL);
+                cx.notify();
+            });
+            section_box = section_box.child(
+                div().w_full().flex().justify_center().child(secondary_pill(
+                    format!("category-view-all-{idx}"),
+                    Some(tr!("View All")),
+                    None,
+                    theme,
+                    click,
+                )),
+            );
+        }
+        section_box.into_any_element()
+    }
+
+    fn carousel_section(
+        &self,
+        idx: usize,
+        section: &CategorySection,
+        title: &str,
+        compact: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pool = playable_pool(&section.items);
+        let size = if compact { 130.0 } else { 150.0 };
+        let spacing = if compact { 8.0 } else { 16.0 };
+        let mut strip = div().id(format!("category-strip-{idx}")).w_full().overflow_x_scroll().child(
+            div().flex().flex_row().gap(px(spacing)).pb(px(4.0)),
+        );
+        for (card_idx, item) in section.items.iter().enumerate() {
+            let item_c = item.clone();
+            let pool_c = pool.clone();
+            let shelf_c = title.to_owned();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                activate_item(&this.core, &this.root, &item_c, &pool_c, &shelf_c, cx);
+                cx.notify();
+            });
+            let menu = item_context_menu(&self.core, &self.root, item, &pool, title, None, true);
+            strip = strip.child(media_card(
+                &self.core,
+                item,
+                size,
+                1,
+                theme,
+                format!("category-card-{idx}-{card_idx}-{}", item.id),
+                click,
+                menu,
+            ));
+        }
+        let mut section_box = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title.to_owned()),
+            );
+        section_box = section_box.child(strip);
+        section_box.into_any_element()
     }
 }
 
-/// Port of the shelf test in _render_sections: a shelf named Songs, or one
-/// whose first rows are all playable and whose name says nothing about video.
+impl Render for CategoryPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme_for(cx);
+        let compact = window.viewport_size().width < px(500.0);
+        if self.loading && self.sections.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(spinner(&theme))
+                .child(muted(tr!("Loading…"), 14.0, &theme))
+                .into_any_element();
+        }
+        if let Some(error) = self.error.as_deref() {
+            let offline = error == "offline";
+            let (leading, title, description) = if offline {
+                (
+                    IconName::WifiOff,
+                    tr!("You're offline"),
+                    tr!("Category pages need an internet connection.\nYour downloaded songs are still available."),
+                )
+            } else {
+                (IconName::TriangleAlert, tr!("Couldn't load this page"), tr!("Try refreshing in a moment."))
+            };
+            let action = (!offline).then(|| self.retry_action(&theme, cx));
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(status_block(leading, title, description, &theme, action))
+                .into_any_element();
+        }
+        self.render_content(compact, &theme, cx).into_any_element()
+    }
+}
+
 fn is_song_section(section: &CategorySection) -> bool {
+    if section.items.is_empty() {
+        return false;
+    }
     let title = section.title.to_lowercase();
     if title == "songs" {
         return true;
@@ -311,15 +379,14 @@ fn is_song_section(section: &CategorySection) -> bool {
     !title.contains("video") && section.items.iter().take(3).all(|item| item.kind.is_playable())
 }
 
-fn heading(title: &str) -> gtk::Label {
-    gtk::Label::builder().label(title).css_classes(["heading"]).halign(gtk::Align::Start).build()
-}
-
-/// The artists, or for an episode its show and length.
 fn plain_subtitle(item: &MediaItem) -> String {
     if item.item_type.as_deref() != Some("Episode") {
         return item.artists_text();
     }
-    let show = item.album.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| item.artists_text());
-    [show, item.duration_text().unwrap_or_default()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{2022} ")
+    let show = item.album.as_ref().map(|album| album.name.clone()).unwrap_or_else(|| item.artists_text());
+    [show, item.duration_text().unwrap_or_default()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{2022} ")
 }

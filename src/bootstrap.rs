@@ -331,3 +331,20 @@ pub fn set_debug_logs(paths: &Paths, enabled: bool) {
         let _ = handle.reload(EnvFilter::new(filter_for(enabled)));
     }
 }
+
+/// Register the bundled Adwaita Sans / Mono fonts with GPUI's text system.
+/// Must run before the first window is laid out.
+pub fn load_gpui_fonts(cx: &mut gpui::App) {
+    use std::borrow::Cow;
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaSans-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaSans-Italic.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaMono-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaMono-Bold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaMono-Italic.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/AdwaitaMono-BoldItalic.ttf").as_slice()),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(%err, "failed to load bundled fonts");
+    }
+}

@@ -4,10 +4,21 @@
 //! read state through `AppCore` / `PlayerHub` and act on playback only through
 //! `Player`'s public methods.
 
+pub mod account_dialogs;
 pub mod assets;
 pub mod color_utils;
+pub mod components;
 pub mod cover;
 pub mod cover_effects;
+pub mod lyrics_view;
+pub mod now_playing;
+pub mod pages;
+pub mod player_bar;
+pub mod playlist_dialogs;
+pub mod preferences;
+pub mod queue_panel;
+pub mod root;
+pub mod stream_info;
 pub mod theme;
 
 /// "m:ss" for timings, "h:mm:ss" from an hour up.

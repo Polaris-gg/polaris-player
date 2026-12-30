@@ -1,69 +1,130 @@
-//! Port of ui/pages/all_moods.py: every pill of one category row as a list,
-//! for when the row on Explore had more than it could show.
+//! All moods and genres page: every pill of one category row as a filtered
+//! list of rows, each opening the category page.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
-use gtk::prelude::*;
-
+use crate::core::CoreRef;
 use crate::net::explore::Category;
-use crate::ui::context::{NavRequest, UiContext};
+use crate::ui::components::{icon, muted};
+use crate::ui::root::AppRoot;
+use crate::ui::theme::theme_for;
 
 pub struct AllMoodsPage {
-    root: gtk::Box,
-    rows: RefCell<Vec<(gtk::ListBoxRow, String)>>,
+    #[allow(dead_code)]
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    title: String,
+    items: Vec<Category>,
+    filter: String,
 }
 
 impl AllMoodsPage {
-    pub fn new(ctx: Rc<UiContext>, title: &str, items: Vec<Category>) -> Rc<Self> {
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vscrollbar_policy(gtk::PolicyType::Automatic).vexpand(true).build();
-        crate::ui::suppress_hover_while_scrolling(&scrolled);
+    pub fn new(core: CoreRef, root: Entity<AppRoot>, title: String, items: Vec<Category>, _cx: &mut Context<Self>) -> Self {
+        Self { core, root, title, items, filter: String::new() }
+    }
 
-        let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).margin_top(24).margin_bottom(24).margin_start(24).margin_end(24).build();
-        content.append(&gtk::Label::builder().label(display_title(title)).css_classes(["title-1"]).halign(gtk::Align::Start).margin_bottom(16).build());
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.filter = text.trim().to_lowercase();
+        cx.notify();
+    }
 
-        let list = gtk::ListBox::builder().css_classes(["boxed-list", "songs-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let mut rows = Vec::new();
-        for item in &items {
-            let row = gtk::ListBoxRow::builder().activatable(true).build();
-            let inner = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).margin_top(12).margin_bottom(12).margin_start(16).margin_end(16).build();
-            inner.append(&gtk::Label::builder().label(&item.title).halign(gtk::Align::Start).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).lines(1).width_chars(1).build());
-            inner.append(&gtk::Image::builder().icon_name("go-next-symbolic").valign(gtk::Align::Center).build());
-            row.set_child(Some(&inner));
-            list.append(&row);
-            rows.push((row, item.title.to_lowercase()));
+    fn render_list(&self, theme: &crate::ui::theme::AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let visible: Vec<&Category> = self
+            .items
+            .iter()
+            .filter(|item| self.filter.is_empty() || item.title.to_lowercase().contains(&self.filter))
+            .collect();
+        if visible.is_empty() {
+            return div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .py(px(48.0))
+                .child(muted(tr!("No results"), 14.0, theme))
+                .into_any_element();
         }
-        content.append(&list);
-
-        let clamp = adw::Clamp::builder().maximum_size(1024).tightening_threshold(600).child(&content).build();
-        scrolled.set_child(Some(&clamp));
-        root.append(&scrolled);
-
-        list.connect_row_activated(move |_, row| {
-            if let Some(item) = items.get(row.index().max(0) as usize) {
-                ctx.nav.go(NavRequest::Category { title: item.title.clone(), params: item.params.clone() });
+        let hover = theme.hover;
+        let mut list = div()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (idx, item) in visible.into_iter().enumerate() {
+            if idx > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(theme.border));
             }
-        });
-
-        Rc::new(Self { root, rows: RefCell::new(rows) })
-    }
-
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
-    }
-
-    /// Hide rows whose pill does not contain the query, like filter_content.
-    pub fn filter_content(&self, text: &str) {
-        let query = text.trim().to_lowercase();
-        for (row, title) in self.rows.borrow().iter() {
-            row.set_visible(query.is_empty() || title.contains(&query));
+            let title = item.title.clone();
+            let params = item.params.clone();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                let title = title.clone();
+                let params = params.clone();
+                this.root.update(cx, |root, cx| root.open_category(title, params, cx));
+            });
+            list = list.child(
+                div()
+                    .id(format!("mood-row-{idx}-{}", item.params))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(click)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.0))
+                            .text_color(theme.fg)
+                            .truncate()
+                            .child(item.title.clone()),
+                    )
+                    .child(icon(IconName::ChevronRight, 16.0, theme.dim_fg)),
+            );
         }
+        list.into_any_element()
     }
 }
 
-/// The page and its navigation entry are both named after the row.
+impl Render for AllMoodsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme_for(cx);
+        let content = div()
+            .w_full()
+            .max_w(px(1024.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .px(px(24.0))
+            .py(px(24.0))
+            .child(
+                div()
+                    .text_size(px(28.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .mb(px(8.0))
+                    .child(display_title(&self.title)),
+            )
+            .child(self.render_list(&theme, cx));
+        div()
+            .id("all-moods-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().w_full().flex().justify_center().child(content))
+            .into_any_element()
+    }
+}
+
 pub fn display_title(title: &str) -> String {
-    // Translators: {title} is the name of a row of categories, like Genres
-    tr!("All {title}", title)
+    tr!("All {title}", title = title)
 }

@@ -1,818 +1,1291 @@
-//! Port of ui/pages/search.py: the Explore feed (mood and genre pills, new
-//! releases, videos, trending and the charts) and the search results view
-//! with its toggle tabs.
+//! Explore tab: mood and genre pills, new release/video/trending strips,
+//! charts with a country picker, and the search results view.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use adw::prelude::*;
-use gtk::glib;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
-use crate::model::{ItemKind, MediaItem};
-use crate::net::explore::{self, Category, ChartArtist, Charts, ExploreData, Trend};
-use crate::net::search::{SearchFilter, SearchResults, search_all, search_more};
-use crate::ui::context::{NavRequest, UiContext};
-use crate::ui::cover::CoverImage;
-use crate::ui::pages::{activate_item, attach_item_menu, clear_children, loading_box, section_header};
-use crate::ui::toast;
-use crate::ui::widgets::media_card::{CardOptions, MediaCard};
-use crate::ui::widgets::scroll_box::HorizontalScrollBox;
-use crate::ui::widgets::song_list::{SONG_THUMB_SIZE, search_subtitle, song_row_with_subtitle};
-use crate::ui::widgets::song_row::SongRow;
+use crate::core::CoreRef;
+use crate::model::{ItemKind, MediaItem, Named, Person};
+use crate::net::browse::Browse;
+use crate::net::explore::{self, Category, ExploreData, Trend};
+use crate::net::search::{self, SearchFilter, SearchResults};
+use crate::state::PlayerEvent;
+use crate::ui::components::{icon, muted, secondary_pill, spinner, status_block};
+use crate::ui::cover::cover_art;
+use crate::ui::pages::home::{
+    activate_item, effective_like_status, item_context_menu, item_menu_button,
+    like_button_el, list_row, media_card, playable_pool, toggle_like,
+};
+use crate::ui::root::AppRoot;
+use crate::ui::theme::{theme_for, AppTheme};
 
-/// How many pills a category row shows before it offers View All.
 const PILL_LIMIT: usize = 20;
-/// Gap between chart cards, which search.py sets on the strip itself.
-const CHART_STRIP_SPACING: i32 = 12;
-/// Gap between sections, tightened for the phone layout by set_compact_mode.
-const SECTION_SPACING: i32 = 24;
-const SECTION_SPACING_COMPACT: i32 = 16;
-/// Section caps, straight from update_explore_ui.
 const NEW_RELEASE_LIMIT: usize = 10;
 const VIDEO_LIMIT: usize = 5;
 const TRENDING_LIMIT: usize = 5;
 const CHART_ARTIST_LIMIT: usize = 20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchTab {
+    Main,
+    Songs,
+    Artists,
+    Playlists,
+    Other,
+}
+
+impl SearchTab {
+    fn key(self) -> &'static str {
+        match self {
+            SearchTab::Main => "main",
+            SearchTab::Songs => "songs",
+            SearchTab::Artists => "artists",
+            SearchTab::Playlists => "playlists",
+            SearchTab::Other => "other",
+        }
+    }
+}
+
 pub struct ExplorePage {
-    stack: gtk::Stack,
-    explore_box: gtk::Box,
-    results_stack: gtk::Stack,
-    toggle_container: gtk::Box,
-    ctx: Rc<UiContext>,
-    cards: RefCell<Vec<Rc<MediaCard>>>,
-    scrollers: RefCell<Vec<Rc<HorizontalScrollBox>>>,
-    toggle_group: RefCell<Option<adw::ToggleGroup>>,
-    song_rows: RefCell<Vec<Rc<SongRow>>>,
-    explore_rows: RefCell<Vec<Rc<SongRow>>>,
-    last_results: RefCell<Vec<MediaItem>>,
-    current_query: RefCell<Option<String>>,
-    inflight: RefCell<Option<tokio::task::AbortHandle>>,
-    explore_inflight: RefCell<Option<tokio::task::AbortHandle>>,
-    /// ISO country code the charts are drawn for, shared with the Python app's prefs.
-    charts_country: RefCell<String>,
-    /// The feed as it was last drawn, so a pill can be followed without refetching.
-    data: RefCell<Option<ExploreData>>,
-    /// The chart country menu and the codes behind its rows.
-    country_menu: RefCell<Option<(gtk::DropDown, Vec<String>)>>,
-    explore_loaded: Cell<bool>,
-    explore_loading: Cell<bool>,
-    explore_retry: Cell<u32>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    data: Option<ExploreData>,
+    explore_loading: bool,
+    explore_loaded: bool,
+    explore_error: Option<String>,
+    explore_retry: u32,
+    explore_gen: u64,
+    charts_country: String,
+    current_query: Option<String>,
+    search_loading: bool,
+    search_results: Option<SearchResults>,
+    search_tab: SearchTab,
+    search_gen: u64,
+    more_loading: Option<SearchFilter>,
+    _subs: Vec<Subscription>,
 }
 
 impl ExplorePage {
-    pub fn new(ctx: Rc<UiContext>) -> Rc<Self> {
-        let stack = gtk::Stack::builder().vexpand(true).build();
-
-        // Results: tab strip plus a stack of result pages.
-        let results_page = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let toggle_container = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).halign(gtk::Align::Center).margin_start(12).margin_end(12).build();
-        let toggle_viewport = gtk::Viewport::builder().hscroll_policy(gtk::ScrollablePolicy::Natural).child(&toggle_container).build();
-        let toggle_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::Never).child(&toggle_viewport).margin_top(16).margin_bottom(8).build();
-        results_page.append(&toggle_scroller);
-        let results_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vhomogeneous(false).hhomogeneous(false).valign(gtk::Align::Start).build();
-        let results_clamp = adw::Clamp::builder().maximum_size(1024).tightening_threshold(600).child(&results_stack).build();
-        let results_scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&results_clamp).build();
-        crate::ui::suppress_hover_while_scrolling(&results_scrolled);
-        results_page.append(&results_scrolled);
-        stack.add_named(&results_page, Some("results"));
-
-        stack.add_named(&loading_box(&tr!("Searching...")), Some("loading"));
-
-        let explore_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(SECTION_SPACING).margin_top(24).margin_bottom(24).margin_start(12).margin_end(12).build();
-        let explore_clamp = adw::Clamp::builder().maximum_size(1024).tightening_threshold(600).child(&explore_box).build();
-        let explore_scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&explore_clamp).build();
-        crate::ui::suppress_hover_while_scrolling(&explore_scrolled);
-        stack.add_named(&explore_scrolled, Some("explore"));
-        stack.set_visible_child_name("explore");
-
-        let country = ctx.paths.read_prefs().get("charts_country").and_then(|v| v.as_str()).unwrap_or("ZZ").to_owned();
-        let page = Rc::new(Self {
-            stack,
-            explore_box,
-            results_stack,
-            toggle_container,
-            ctx,
-            cards: RefCell::new(Vec::new()),
-            scrollers: RefCell::new(Vec::new()),
-            toggle_group: RefCell::new(None),
-            song_rows: RefCell::new(Vec::new()),
-            explore_rows: RefCell::new(Vec::new()),
-            last_results: RefCell::new(Vec::new()),
-            current_query: RefCell::new(None),
-            inflight: RefCell::new(None),
-            explore_inflight: RefCell::new(None),
-            charts_country: RefCell::new(country),
-            data: RefCell::new(None),
-            country_menu: RefCell::new(None),
-            explore_loaded: Cell::new(false),
-            explore_loading: Cell::new(false),
-            explore_retry: Cell::new(0),
+    pub fn new(core: CoreRef, root: Entity<AppRoot>, cx: &mut Context<Self>) -> Self {
+        let charts_country = core
+            .paths
+            .read_prefs()
+            .get("charts_country")
+            .and_then(|value| value.as_str())
+            .unwrap_or("ZZ")
+            .to_owned();
+        let hub = core.hub.clone();
+        let sub = cx.subscribe(&hub, |this: &mut Self, _hub, event: &PlayerEvent, cx| match event {
+            PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Status | PlayerEvent::QueueStarted => cx.notify(),
+            _ => {}
         });
-        let weak = Rc::downgrade(&page);
-        glib::idle_add_local_once(move || {
-            if let Some(p) = weak.upgrade() {
-                p.load_explore_data(false);
-            }
-        });
-        // Port of _check_and_reset_if_empty: coming back to the tab with no
-        // search running shows the feed, and loads it if it never arrived.
-        let weak = Rc::downgrade(&page);
-        page.stack.connect_map(move |_| {
-            let Some(p) = weak.upgrade() else { return };
-            if p.current_query.borrow().is_some() {
-                return;
-            }
-            p.stack.set_visible_child_name("explore");
-            p.load_explore_data(false);
-        });
+        let mut page = Self {
+            core,
+            root,
+            data: None,
+            explore_loading: false,
+            explore_loaded: false,
+            explore_error: None,
+            explore_retry: 0,
+            explore_gen: 0,
+            charts_country,
+            current_query: None,
+            search_loading: false,
+            search_results: None,
+            search_tab: SearchTab::Main,
+            search_gen: 0,
+            more_loading: None,
+            _subs: vec![sub],
+        };
+        page.load_explore_data(false, cx);
         page
     }
 
-    pub fn widget(&self) -> &gtk::Stack {
-        &self.stack
+    pub fn show_explore(&mut self, cx: &mut Context<Self>) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.current_query = None;
+        self.search_loading = false;
+        self.search_results = None;
+        self.more_loading = None;
+        self.search_tab = SearchTab::Main;
+        if !self.explore_loaded && !self.explore_loading {
+            self.load_explore_data(false, cx);
+        }
+        cx.notify();
     }
 
-    pub fn set_compact(&self, compact: bool) {
-        if compact {
-            self.stack.add_css_class("compact");
+    pub fn show_results(&mut self, query: &str, cx: &mut Context<Self>) {
+        let query = query.trim();
+        if query.is_empty() {
+            self.show_explore(cx);
+            return;
+        }
+        if self.current_query.as_deref() == Some(query) {
+            return;
+        }
+        self.start_search(query.to_owned(), cx);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self.current_query.clone() {
+            self.current_query = None;
+            self.start_search(query, cx);
         } else {
-            self.stack.remove_css_class("compact");
-        }
-        // Sections sit closer together on a phone, feed and result tabs alike.
-        let spacing = if compact { SECTION_SPACING_COMPACT } else { SECTION_SPACING };
-        self.explore_box.set_spacing(spacing);
-        let mut child = self.results_stack.first_child();
-        while let Some(page) = child {
-            child = page.next_sibling();
-            if let Some(page) = page.downcast_ref::<gtk::Box>() {
-                page.set_spacing(spacing);
-            }
-        }
-        for card in self.cards.borrow().iter() {
-            card.set_compact(compact);
+            self.load_explore_data(true, cx);
         }
     }
 
-    /// Back to the feed, after the search bar closes. Cancels a running search.
-    pub fn show_explore(&self) {
-        self.current_query.replace(None);
-        if let Some(handle) = self.inflight.borrow_mut().take() {
-            handle.abort();
-        }
-        self.stack.set_visible_child_name("explore");
-    }
+    fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let my_gen = self.search_gen;
+        self.current_query = Some(query.clone());
+        self.search_loading = true;
+        self.search_results = None;
+        self.more_loading = None;
+        self.search_tab = SearchTab::Main;
+        cx.notify();
 
-    // -- explore feed -----------------------------------------------------
-
-    /// Port of load_explore_data: one fetch at a time, skipped once the feed
-    /// is there unless forced. A forced load cancels the one in flight, so a
-    /// country change is never swallowed by the fetch it replaces.
-    pub fn load_explore_data(self: &Rc<Self>, force: bool) {
-        if (self.explore_loading.get() || self.explore_loaded.get()) && !force {
+        if !self.core.online.is_online() {
+            let items = local_results(&self.core.downloads.all(), &query);
+            self.search_results = Some(SearchResults { items, ..SearchResults::default() });
+            self.search_loading = false;
+            cx.notify();
             return;
         }
-        if let Some(handle) = self.explore_inflight.borrow_mut().take() {
-            handle.abort();
-        }
-        if force {
-            self.explore_loaded.set(false);
-        }
-        self.explore_loading.set(true);
 
-        if !self.ctx.online.is_online() {
-            self.update_explore_ui(None);
-            return;
-        }
-        if self.explore_box.first_child().is_none() {
-            self.explore_box.append(&loading_box(&tr!("Loading…")));
-        }
-
-        let api = self.ctx.net.client().api();
-        let country = self.charts_country.borrow().clone();
-        let labels = self.ctx.net.client().localized_api().map(|labels| labels as std::sync::Arc<dyn crate::net::browse::Browse>);
-        let handle = self.ctx.net.spawn(explore::load_explore(api, labels, country));
-        self.explore_inflight.replace(Some(handle.abort_handle()));
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let query_c = query.clone();
+        let handle = self.core.net.spawn(search::search_all(api, query_c));
+        let root = self.root.clone();
+        let wanted = query.clone();
+        cx.spawn(async move |this, cx| {
             let outcome = handle.await;
-            let Some(page) = weak.upgrade() else { return };
-            // An aborted fetch was replaced; the load that replaced it owns the state.
-            let Ok(result) = outcome else { return };
-            page.explore_inflight.borrow_mut().take();
-            match result {
-                Ok(data) => page.update_explore_ui(Some(data)),
-                Err(err) => {
-                    tracing::warn!(%err, "explore fetch failed");
-                    page.update_explore_ui(None);
-                }
-            }
-        });
-    }
-
-    /// Port of update_explore_ui. No data means offline, or a failure that is
-    /// retried three times with growing delays before the Retry button.
-    fn update_explore_ui(self: &Rc<Self>, data: Option<ExploreData>) {
-        self.explore_loading.set(false);
-        let Some(data) = data else {
-            if !self.ctx.online.is_online() {
-                self.clear_explore();
-                self.explore_box.append(&status_box("network-offline-symbolic", &tr!("You're offline"), Some(&tr!("Explore requires an internet connection.\nYour downloaded songs are still available."))));
-                return;
-            }
-            let attempt = self.explore_retry.get();
-            if attempt < 3 {
-                self.explore_retry.set(attempt + 1);
-                let weak = Rc::downgrade(self);
-                glib::timeout_add_local_once(Duration::from_millis(1500 * (attempt as u64 + 1)), move || {
-                    if let Some(p) = weak.upgrade() {
-                        if !p.explore_loaded.get() {
-                            p.load_explore_data(true);
+            let toast: Option<String> = this
+                .update(cx, |this, cx| {
+                    if this.search_gen != my_gen || this.current_query.as_deref() != Some(wanted.as_str()) {
+                        return None;
+                    }
+                    this.search_loading = false;
+                    this.more_loading = None;
+                    this.search_tab = SearchTab::Main;
+                    match outcome {
+                        Ok(Ok(results)) => {
+                            this.search_results = Some(results);
+                            cx.notify();
+                            None
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, query = %wanted, "search failed");
+                            this.search_results = Some(SearchResults::default());
+                            cx.notify();
+                            Some(tr!("Search failed: {err}", err = err))
+                        }
+                        Err(_) => {
+                            this.search_results = Some(SearchResults::default());
+                            cx.notify();
+                            None
                         }
                     }
+                })
+                .ok()
+                .flatten();
+            if let Some(message) = toast {
+                let _ = cx.update(|cx| {
+                    root.update(cx, |root, cx| root.toast(message, cx));
                 });
-            } else {
-                self.show_explore_retry_placeholder();
             }
-            return;
-        };
-        self.clear_explore();
-        self.explore_loaded.set(true);
-        self.explore_retry.set(0);
-        self.populate_explore(&data);
-        self.data.replace(Some(data));
+        })
+        .detach();
     }
 
-    fn show_explore_retry_placeholder(self: &Rc<Self>) {
-        self.clear_explore();
-        let status = status_box("dialog-warning-symbolic", &tr!("Couldn't load Explore"), None);
-        let retry = gtk::Button::builder().label(tr!("Retry")).css_classes(["pill", "suggested-action"]).halign(gtk::Align::Center).build();
-        let weak = Rc::downgrade(self);
-        retry.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade() {
-                p.explore_retry.set(0);
-                p.load_explore_data(true);
-            }
-        });
-        status.append(&retry);
-        self.explore_box.append(&status);
-    }
-
-    fn clear_explore(&self) {
-        clear_children(&self.explore_box);
-        self.cards.borrow_mut().clear();
-        self.scrollers.borrow_mut().clear();
-        self.explore_rows.borrow_mut().clear();
-        self.country_menu.replace(None);
-    }
-
-    fn populate_explore(self: &Rc<Self>, data: &ExploreData) {
-        // The separated grids when the categories call answered, the feed's
-        // own single row when it did not. "For you" is picked for the account
-        // and leads, the way the Moods & Genres page orders them.
-        // Podcasts lead the genre pills, since YouTube keeps them behind a Home chip rather than a genre.
-        let with_podcasts = |pills: &[Category]| {
-            let podcasts = Category { title: tr!("Podcasts"), params: crate::net::explore::PODCASTS_KEY.to_owned() };
-            std::iter::once(podcasts).chain(pills.iter().cloned()).collect::<Vec<_>>()
-        };
-        if !data.for_you.is_empty() || !data.moods.is_empty() || !data.genres.is_empty() {
-            // YouTube picks For You from the same lists, and a pill reads once.
-            let unpicked = |pills: Vec<Category>| pills.into_iter().filter(|c| !data.for_you.iter().any(|f| f.title == c.title)).collect::<Vec<_>>();
-            self.add_pill_section(&tr!("Moods & Moments"), &[], &unpicked(data.moods.clone()));
-            self.add_pill_section(&if data.for_you.is_empty() { tr!("Genres") } else { tr!("For You & Genres") }, &data.for_you, &unpicked(with_podcasts(&data.genres)));
-        } else {
-            self.add_pill_section(&tr!("Moods & Genres"), &[], &with_podcasts(&data.feed.moods_and_genres));
-        }
-
-        self.add_row_section(&tr!("New Albums & Singles"), capped(&data.feed.new_releases, NEW_RELEASE_LIMIT));
-        self.add_row_section(&tr!("New Music Videos"), capped(&data.feed.new_videos, VIDEO_LIMIT));
-        self.add_row_section(&tr!("Trending"), capped(&data.feed.trending, TRENDING_LIMIT));
-        if let Some(charts) = &data.charts {
-            self.add_charts(charts);
-        }
-        self.set_compact(self.ctx.compact.get());
-    }
-
-    /// A scrolling row of pills. Past the limit its heading offers View All,
-    /// which opens the full list on its own page.
-    /// `lead` comes first in full, parted from the rest by a line.
-    fn add_pill_section(self: &Rc<Self>, title: &str, lead: &[Category], categories: &[Category]) {
-        if categories.is_empty() {
+    fn load_explore_data(&mut self, force: bool, cx: &mut Context<Self>) {
+        if (self.explore_loading || self.explore_loaded) && !force {
             return;
         }
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        let on_view_all = (categories.len() > PILL_LIMIT).then(|| {
-            let ctx = self.ctx.clone();
-            let (title, items) = (title.to_owned(), lead.iter().chain(categories).cloned().collect::<Vec<_>>());
-            Box::new(move || ctx.nav.go(NavRequest::AllMoods { title: title.clone(), items: items.clone() })) as Box<dyn Fn()>
-        });
-        section.append(&section_header(title, on_view_all));
-        let scroll_box = HorizontalScrollBox::new();
-        scroll_box.set_edge_fade(true);
-        let chips = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
-        for (index, category) in lead.iter().chain(categories.iter().take(PILL_LIMIT)).enumerate() {
-            if index == lead.len() && index > 0 {
-                chips.append(&gtk::Separator::builder().orientation(gtk::Orientation::Vertical).margin_top(6).margin_bottom(6).margin_start(4).margin_end(4).build());
-            }
-            let button = gtk::Button::builder().label(&category.title).css_classes(["category-chip"]).build();
-            let ctx = self.ctx.clone();
-            let category = category.clone();
-            button.connect_clicked(move |_| ctx.nav.go(NavRequest::Category { title: category.title.clone(), params: category.params.clone() }));
-            chips.append(&button);
+        self.explore_gen = self.explore_gen.wrapping_add(1);
+        let my_gen = self.explore_gen;
+        if force {
+            self.explore_loaded = false;
         }
-        scroll_box.set_content(&chips);
-        section.append(scroll_box.widget());
-        self.explore_box.append(&section);
-        self.scrollers.borrow_mut().push(scroll_box);
-    }
+        self.explore_loading = true;
+        self.explore_error = None;
+        cx.notify();
 
-    /// One boxed list of rows, what add_section built for every feed shelf.
-    fn add_row_section(self: &Rc<Self>, title: &str, items: &[MediaItem]) {
-        if items.is_empty() {
+        if !self.core.online.is_online() {
+            self.explore_loading = false;
+            self.explore_loaded = false;
+            self.explore_error = Some("offline".to_owned());
+            self.data = None;
+            cx.notify();
             return;
         }
-        self.add_song_list(&self.explore_box, title, title, items, &self.explore_rows);
+
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let labels: Option<Arc<dyn Browse>> = self.core.net.client().localized_api().map(|api| api as Arc<dyn Browse>);
+        let country = self.charts_country.clone();
+        let handle = self.core.net.spawn(explore::load_explore(api, labels, country));
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let retry = this
+                .update(cx, |this, cx| {
+                    if this.explore_gen != my_gen {
+                        return None;
+                    }
+                    match outcome {
+                        Ok(Ok(data)) => {
+                            this.explore_loading = false;
+                            this.explore_loaded = true;
+                            this.explore_retry = 0;
+                            this.explore_error = None;
+                            this.data = Some(data);
+                            cx.notify();
+                            None
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "explore fetch failed");
+                            this.handle_explore_failure(cx)
+                        }
+                        Err(_) => {
+                            this.explore_loading = false;
+                            this.explore_loaded = false;
+                            this.explore_error = Some("error".to_owned());
+                            this.data = None;
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(attempt) = retry {
+                let timer = cx.background_executor().timer(Duration::from_millis(1500 * attempt as u64));
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.load_explore_data(true, cx);
+                });
+            }
+        })
+        .detach();
     }
 
-    /// Demo hook: pick a chart country through the menu itself, so the
-    /// reload runs the same way a click on it does.
-    pub fn pick_chart_country_for_demo(&self, code: &str) -> bool {
-        let menu = self.country_menu.borrow();
-        let Some((dropdown, codes)) = menu.as_ref() else { return false };
-        let Some(index) = codes.iter().position(|c| c == code) else { return false };
-        dropdown.set_selected(index as u32);
-        true
-    }
-
-    /// Demo hook: follow the first genre pill, the way a click on it does.
-    pub fn open_first_category_for_demo(&self) -> bool {
-        let data = self.data.borrow();
-        let Some(category) = data.as_ref().and_then(|d| d.genres.first().or_else(|| d.moods.first())) else { return false };
-        self.ctx.nav.go(NavRequest::Category { title: category.title.clone(), params: category.params.clone() });
-        true
-    }
-
-    /// Demo hook: the View All beside the genre row's heading.
-    pub fn open_all_moods_for_demo(&self) -> bool {
-        let data = self.data.borrow();
-        let Some(items) = data.as_ref().map(|d| if d.genres.is_empty() { d.moods.clone() } else { d.genres.clone() }) else { return false };
-        if items.is_empty() {
-            return false;
-        }
-        self.ctx.nav.go(NavRequest::AllMoods { title: tr!("Genres"), items });
-        true
-    }
-
-    // -- charts -----------------------------------------------------------
-
-    /// Port of _add_charts_sections: the heading with its country menu, the
-    /// chart playlists as cards, then the ranked artists.
-    fn add_charts(self: &Rc<Self>, charts: &Charts) {
-        let header = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).build();
-        header.append(&gtk::Label::builder().label(tr!("Charts")).css_classes(["title-3"]).halign(gtk::Align::Start).hexpand(true).build());
-        if let Some(dropdown) = self.country_dropdown(&charts.countries) {
-            header.append(&dropdown);
-        }
-        self.explore_box.append(&header);
-
-        // A premium account gets daily and weekly rows where everyone else
-        // gets one trending row.
-        self.add_chart_playlists(&tr!("Trending"), &charts.videos);
-        self.add_chart_playlists(&tr!("Daily"), &charts.daily);
-        self.add_chart_playlists(&tr!("Weekly"), &charts.weekly);
-        self.add_chart_playlists(&tr!("Genre Charts"), &charts.genres);
-        self.add_chart_artists(&tr!("Top Artists"), &charts.artists);
-    }
-
-    /// The country menu, built only once YouTube has told us the choices.
-    /// Selecting one saves the code both apps read and reloads the feed.
-    fn country_dropdown(self: &Rc<Self>, codes: &[String]) -> Option<gtk::DropDown> {
-        if codes.is_empty() {
+    fn handle_explore_failure(&mut self, cx: &mut Context<Self>) -> Option<u32> {
+        if !self.core.online.is_online() {
+            self.explore_loading = false;
+            self.explore_loaded = false;
+            self.explore_error = Some("offline".to_owned());
+            self.data = None;
+            cx.notify();
             return None;
         }
-        let options = explore::country_options(codes);
-        let names: Vec<&str> = options.iter().map(|(_, name)| name.as_str()).collect();
-        let dropdown = gtk::DropDown::from_strings(&names);
-        dropdown.add_css_class("flat");
-        // Select before connecting, so restoring the saved country is not a change.
-        if let Some(index) = options.iter().position(|(code, _)| *code == *self.charts_country.borrow()) {
-            dropdown.set_selected(index as u32);
+        if self.explore_retry < 3 {
+            self.explore_retry += 1;
+            self.explore_loading = true;
+            self.explore_error = None;
+            cx.notify();
+            Some(self.explore_retry)
+        } else {
+            self.explore_loading = false;
+            self.explore_loaded = false;
+            self.explore_error = Some("error".to_owned());
+            self.data = None;
+            cx.notify();
+            None
         }
-        let codes: Vec<String> = options.into_iter().map(|(code, _)| code).collect();
-        self.country_menu.replace(Some((dropdown.clone(), codes.clone())));
-        let weak = Rc::downgrade(self);
-        dropdown.connect_selected_notify(move |dd| {
-            let Some(page) = weak.upgrade() else { return };
-            let Some(code) = codes.get(dd.selected() as usize) else { return };
-            if *code == *page.charts_country.borrow() {
-                return;
-            }
-            page.charts_country.replace(code.clone());
-            let code = code.clone();
-            page.ctx.paths.update_prefs(|prefs| {
-                prefs.insert("charts_country".into(), serde_json::Value::String(code));
-            });
-            page.load_explore_data(true);
-        });
-        Some(dropdown)
     }
 
-    /// Port of _add_chart_playlists: a card strip of chart playlists.
-    fn add_chart_playlists(self: &Rc<Self>, title: &str, items: &[MediaItem]) {
-        if items.is_empty() {
-            return;
-        }
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        section.append(&heading(title));
-        let scroll_box = HorizontalScrollBox::new();
-        scroll_box.widget().set_margin_bottom(8);
-        // A chart strip keeps its own spacing at every width, like the Python page.
-        let strip = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(CHART_STRIP_SPACING).build();
-        for item in items {
-            let card = MediaCard::new(&self.ctx, item.clone(), CardOptions { title_lines: 2, ..CardOptions::default() });
-            let (ctx, shelf) = (self.ctx.clone(), title.to_owned());
-            card.connect_clicked(move |item| activate_item(&ctx, item, &[], &shelf));
-            attach_item_menu(&self.ctx, card.widget(), item.clone());
-            strip.append(card.widget());
-            self.cards.borrow_mut().push(card);
-        }
-        scroll_box.set_content(&strip);
-        section.append(scroll_box.widget());
-        self.explore_box.append(&section);
-        self.scrollers.borrow_mut().push(scroll_box);
+    fn retry_action(&self, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        secondary_pill(
+            "explore-retry",
+            Some(tr!("Retry")),
+            Some(IconName::RefreshCw),
+            theme,
+            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.explore_retry = 0;
+                this.load_explore_data(true, cx);
+            }),
+        )
+        .into_any_element()
     }
 
-    /// Port of _add_chart_artists: rank, trend arrow, picture, name and
-    /// subscriber count, opening the artist page.
-    fn add_chart_artists(self: &Rc<Self>, title: &str, artists: &[ChartArtist]) {
-        if artists.is_empty() {
-            return;
-        }
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        section.append(&heading(title));
-        let list = gtk::ListBox::builder().css_classes(["boxed-list", "songs-list"]).selection_mode(gtk::SelectionMode::None).build();
-        for artist in artists.iter().take(CHART_ARTIST_LIMIT) {
-            let row = gtk::ListBoxRow::builder().activatable(true).build();
-            let inner = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).css_classes(["song-row"]).build();
-            row.set_child(Some(&inner));
+    fn render_explore_feed(&self, data: &ExploreData, compact: bool, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let gap = if compact { 16.0 } else { 24.0 };
+        let mut content = div()
+            .w_full()
+            .max_w(px(1024.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .px(px(12.0))
+            .py(px(24.0));
 
-            inner.append(&gtk::Label::builder().label(artist.rank.clone().unwrap_or_default()).width_chars(3).css_classes(["heading"]).valign(gtk::Align::Center).build());
-            let (icon, css) = match artist.trend {
-                Trend::Up => ("go-up-symbolic", "success"),
-                Trend::Down => ("go-down-symbolic", "error"),
-                Trend::Neutral => ("go-next-symbolic", "dim-label"),
+        let with_podcasts = |pills: &[Category]| -> Vec<Category> {
+            let mut out = Vec::with_capacity(pills.len() + 1);
+            out.push(Category { title: tr!("Podcasts"), params: explore::PODCASTS_KEY.to_owned() });
+            out.extend(pills.iter().cloned());
+            out
+        };
+
+        if !data.for_you.is_empty() || !data.moods.is_empty() || !data.genres.is_empty() {
+            let unpicked = |pills: Vec<Category>| -> Vec<Category> {
+                pills
+                    .into_iter()
+                    .filter(|category| !data.for_you.iter().any(|lead| lead.title == category.title))
+                    .collect()
             };
-            inner.append(&gtk::Image::builder().icon_name(icon).pixel_size(12).valign(gtk::Align::Center).css_classes([css]).build());
-
-            let cover = CoverImage::in_context(&self.ctx, SONG_THUMB_SIZE);
-            cover.widget().add_css_class("song-img");
-            match &artist.item.thumb {
-                Some(url) => cover.load(url),
-                None => cover.set_placeholder("avatar-default-symbolic"),
+            let moods = unpicked(data.moods.clone());
+            if !moods.is_empty() {
+                content = content.child(self.pill_section(tr!("Moods & Moments"), &[], &moods, theme, cx, "explore-moods"));
             }
-            inner.append(cover.widget());
-            unsafe { row.set_data("cover", cover) };
-
-            let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).valign(gtk::Align::Center).hexpand(true).build();
-            text.append(&gtk::Label::builder().label(&artist.item.title).halign(gtk::Align::Start).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).lines(1).width_chars(1).build());
-            if let Some(subscribers) = artist.item.subscribers.as_deref().filter(|s| !s.is_empty()) {
-                text.append(&gtk::Label::builder().label(subscribers).halign(gtk::Align::Start).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).lines(1).width_chars(1).css_classes(["dim-label", "caption"]).build());
+            let genres = unpicked(with_podcasts(&data.genres));
+            if !data.for_you.is_empty() || !genres.is_empty() {
+                let title = if data.for_you.is_empty() { tr!("Genres") } else { tr!("For You & Genres") };
+                content = content.child(self.pill_section(title, &data.for_you, &genres, theme, cx, "explore-genres"));
             }
-            inner.append(&text);
-
-            attach_item_menu(&self.ctx, &row, artist.item.clone());
-            list.append(&row);
+        } else {
+            let pills = with_podcasts(&data.feed.moods_and_genres);
+            if !pills.is_empty() {
+                content = content.child(self.pill_section(tr!("Moods & Genres"), &[], &pills, theme, cx, "explore-moods-genres"));
+            }
         }
-        let ctx = self.ctx.clone();
-        let items: Vec<MediaItem> = artists.iter().take(CHART_ARTIST_LIMIT).map(|a| a.item.clone()).collect();
-        list.connect_row_activated(move |_, row| {
-            if let Some(item) = items.get(row.index().max(0) as usize) {
-                ctx.nav.go(NavRequest::Artist { id: Some(item.id.clone()), name: item.title.clone() });
-            }
-        });
-        section.append(&list);
-        self.explore_box.append(&section);
+
+        let releases = capped(&data.feed.new_releases, NEW_RELEASE_LIMIT);
+        if !releases.is_empty() {
+            content = content.child(self.feed_strip_section(tr!("New Albums & Singles"), releases, compact, theme, cx, "explore-releases"));
+        }
+        let videos = capped(&data.feed.new_videos, VIDEO_LIMIT);
+        if !videos.is_empty() {
+            content = content.child(self.feed_strip_section(tr!("New Music Videos"), videos, compact, theme, cx, "explore-videos"));
+        }
+        let trending = capped(&data.feed.trending, TRENDING_LIMIT);
+        if !trending.is_empty() {
+            content = content.child(self.feed_strip_section(tr!("Trending"), trending, compact, theme, cx, "explore-trending"));
+        }
+        if let Some(charts) = data.charts.as_ref() {
+            content = content.child(self.charts_section(charts, compact, theme, cx));
+        }
+
+        div()
+            .id("explore-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().w_full().flex().justify_center().child(content))
+            .into_any_element()
     }
 
-    // -- search results ---------------------------------------------------
+    fn pill_section(
+        &self,
+        title: String,
+        lead: &[Category],
+        categories: &[Category],
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let mut section = div().w_full().flex().flex_col().gap(px(8.0));
+        let mut header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title.clone()),
+            );
+        if categories.len() > PILL_LIMIT {
+            let items: Vec<Category> = lead.iter().chain(categories.iter()).cloned().collect();
+            let title_c = title.clone();
+            let accent = theme.accent_text;
+            header = header.child(
+                div()
+                    .id(format!("{id_prefix}-view-all"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(theme.dim_fg)
+                    .hover(move |style| style.text_color(accent))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        let title = title_c.clone();
+                        let items = items.clone();
+                        this.root.update(cx, |root, cx| root.open_all_moods(title, items, cx));
+                    }))
+                    .child(tr!("View All"))
+                    .child(icon(IconName::ChevronRight, 14.0, theme.dim_fg)),
+            );
+        }
+        section = section.child(header);
 
-    /// Search YouTube Music through the client on the tokio runtime and lay
-    /// the results out in tabs like update_results. A newer query cancels the
-    /// older request, and a stale reply is dropped when it lands.
-    pub fn show_results(self: &Rc<Self>, query: &str) {
-        let query = query.trim().to_owned();
-        if query.is_empty() {
-            self.show_explore();
-            return;
-        }
-        if self.current_query.borrow().as_deref() == Some(query.as_str()) {
-            return;
-        }
-        self.current_query.replace(Some(query.clone()));
-        if let Some(handle) = self.inflight.borrow_mut().take() {
-            handle.abort();
-        }
-        // Port of _search_local: without a network, search what is on disk.
-        if !self.ctx.online.is_online() {
-            let items = local_results(&self.ctx.downloads.all(), &query);
-            self.render_results(&query, SearchResults { items, ..SearchResults::default() });
-            return;
-        }
-        self.stack.set_visible_child_name("loading");
-
-        let client = self.ctx.net.client().api();
-        let handle = self.ctx.net.spawn(search_all(client, query.clone()));
-        self.inflight.replace(Some(handle.abort_handle()));
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let outcome = handle.await;
-            let Some(page) = weak.upgrade() else { return };
-            if page.current_query.borrow().as_deref() != Some(query.as_str()) {
-                return;
+        let mut row = div().flex().flex_row().items_center().gap(px(8.0)).pb(px(4.0));
+        let mut pills: Vec<&Category> = lead.iter().collect();
+        pills.extend(categories.iter().take(PILL_LIMIT));
+        for (index, category) in pills.into_iter().enumerate() {
+            if index == lead.len() && index > 0 {
+                row = row.child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(theme.border));
             }
-            page.inflight.borrow_mut().take();
-            match outcome {
-                Ok(Ok(results)) => page.render_results(&query, results),
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, %query, "search failed");
-                    toast(&page.stack, &tr!("Search failed: {err}", err));
-                    page.render_results(&query, SearchResults::default());
+            let title_c = category.title.clone();
+            let params_c = category.params.clone();
+            let hover = theme.card_hover;
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                let title = title_c.clone();
+                let params = params_c.clone();
+                this.root.update(cx, |root, cx| root.open_category(title, params, cx));
+            });
+            row = row.child(
+                div()
+                    .id(format!("{id_prefix}-pill-{index}-{}", category.params))
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded_full()
+                    .bg(theme.card_bg)
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(theme.fg)
+                    .hover(move |style| style.bg(hover))
+                    .on_click(click)
+                    .child(category.title.clone()),
+            );
+        }
+        section = section.child(div().id(format!("{id_prefix}-pills")).w_full().overflow_x_scroll().child(row));
+        section.into_any_element()
+    }
+
+    fn feed_strip_section(
+        &self,
+        title: String,
+        items: &[MediaItem],
+        compact: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let mut section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title.clone()),
+            );
+        section = section.child(self.card_strip(items, &title, compact, theme, cx, id_prefix));
+        section.into_any_element()
+    }
+
+    fn card_strip(
+        &self,
+        items: &[MediaItem],
+        shelf: &str,
+        compact: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let pool = playable_pool(items);
+        let size = if compact { 130.0 } else { 150.0 };
+        let spacing = if compact { 8.0 } else { 16.0 };
+        let mut strip = div().id(format!("{id_prefix}-scroll")).w_full().overflow_x_scroll().child(
+            div().flex().flex_row().gap(px(spacing)).pb(px(4.0)),
+        );
+        for (idx, item) in items.iter().enumerate() {
+            let item_c = item.clone();
+            let pool_c = pool.clone();
+            let shelf_c = shelf.to_owned();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                activate_item(&this.core, &this.root, &item_c, &pool_c, &shelf_c, cx);
+                cx.notify();
+            });
+            let menu = item_context_menu(&self.core, &self.root, item, &pool, shelf, None, false);
+            strip = strip.child(media_card(
+                &self.core,
+                item,
+                size,
+                2,
+                theme,
+                format!("{id_prefix}-card-{idx}-{}", item.id),
+                click,
+                menu,
+            ));
+        }
+        strip.into_any_element()
+    }
+
+    fn charts_section(&self, charts: &explore::Charts, compact: bool, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut section = div().w_full().flex().flex_col().gap(px(14.0));
+        let options = explore::country_options(&charts.countries);
+        let current_label = options
+            .iter()
+            .find(|(code, _)| *code == self.charts_country)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| self.charts_country.clone());
+        let mut header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(22.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(tr!("Charts")),
+            );
+        if !options.is_empty() {
+            let page = cx.entity();
+            let options_for_menu = options.clone();
+            let current_code = self.charts_country.clone();
+            let menu_builder = move |mut menu: PopupMenu, _window: &mut Window, _cx: &mut Context<PopupMenu>| -> PopupMenu {
+                let page = page.clone();
+                let current = current_code.clone();
+                for (code, name) in options_for_menu.clone() {
+                    let checked = code == current;
+                    let page = page.clone();
+                    let code_c = code.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(checked)
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let code_c = code_c.clone();
+                                page.update(cx, |this, cx| {
+                                    if this.charts_country == code_c {
+                                        return;
+                                    }
+                                    this.charts_country = code_c.clone();
+                                    let pref = code_c.clone();
+                                    this.core.paths.update_prefs(|prefs| {
+                                        prefs.insert("charts_country".to_owned(), serde_json::Value::String(pref));
+                                    });
+                                    this.load_explore_data(true, cx);
+                                });
+                            }),
+                    );
                 }
-                Err(_) => {}
+                menu
+            };
+            header = header.child(
+                Button::new("charts-country")
+                    .ghost()
+                    .label(current_label)
+                    .icon(icon(IconName::ChevronDown, 14.0, theme.fg))
+                    .dropdown_menu(menu_builder),
+            );
+        }
+        section = section.child(header);
+
+        let mut body = div().w_full().flex().flex_col().gap(px(14.0));
+        for (key, title, items) in [
+            ("chart-videos", tr!("Trending"), &charts.videos),
+            ("chart-daily", tr!("Daily"), &charts.daily),
+            ("chart-weekly", tr!("Weekly"), &charts.weekly),
+            ("chart-genres", tr!("Genre Charts"), &charts.genres),
+        ] {
+            if !items.is_empty() {
+                body = body.child(self.chart_strip(key, title, items, compact, theme, cx));
             }
-        });
+        }
+        if !charts.artists.is_empty() {
+            body = body.child(self.chart_artists(&charts.artists, theme, cx));
+        }
+        section = section.child(body);
+        section.into_any_element()
     }
 
-    fn render_results(self: &Rc<Self>, query: &str, results: SearchResults) {
-        self.stack.set_visible_child_name("results");
-        clear_children(&self.results_stack);
-        clear_children(&self.toggle_container);
-        self.toggle_group.replace(None);
-        self.song_rows.borrow_mut().clear();
+    fn chart_strip(
+        &self,
+        id_prefix: &str,
+        title: String,
+        items: &[MediaItem],
+        compact: bool,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_size(px(17.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .child(title.clone()),
+        );
+        section = section.child(self.card_strip(items, &title, compact, theme, cx, id_prefix));
+        section.into_any_element()
+    }
 
+    fn chart_artists(&self, artists: &[explore::ChartArtist], theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut section = div().w_full().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_size(px(17.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .child(tr!("Top Artists")),
+        );
+        let mut list = div()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (idx, artist) in artists.iter().take(CHART_ARTIST_LIMIT).enumerate() {
+            if idx > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(theme.border));
+            }
+            let item = artist.item.clone();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                let id = Some(item.id.clone());
+                let name = item.title.clone();
+                this.root.update(cx, |root, cx| root.open_artist(id, name, cx));
+            });
+            let menu = item_context_menu(&self.core, &self.root, &artist.item, &[], "Top Artists", None, false);
+            let menu_button = if artist.item.id.is_empty() {
+                None
+            } else {
+                Some(item_menu_button(
+                    format!("chart-artist-menu-{idx}"),
+                    &self.core,
+                    &self.root,
+                    &artist.item,
+                    &[],
+                    "Top Artists",
+                    None,
+                    false,
+                    theme,
+                ))
+            };
+            let (trend_icon, trend_color) = match artist.trend {
+                Trend::Up => (IconName::TrendingUp, theme.success),
+                Trend::Down => (IconName::TrendingDown, theme.danger),
+                Trend::Neutral => (IconName::Minus, theme.dim_fg),
+            };
+            let hover = theme.hover;
+            let mut row = div()
+                .id(format!("chart-artist-{idx}-{}", artist.item.id))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(click)
+                .context_menu(menu)
+                .child(
+                    div()
+                        .w(px(32.0))
+                        .flex_none()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.dim_fg)
+                        .child(artist.rank.clone().unwrap_or_default()),
+                )
+                .child(icon(trend_icon, 14.0, trend_color))
+                .child(
+                    div()
+                        .size(px(44.0))
+                        .flex_none()
+                        .child(cover_art(
+                            &self.core.cover,
+                            artist.item.thumb.as_deref().unwrap_or(""),
+                            "",
+                            44.0,
+                            22.0,
+                            theme.card_bg,
+                            theme.dim_fg,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate()
+                                .child(artist.item.title.clone()),
+                        )
+                        .when_some(
+                            artist.item.subscribers.clone().filter(|subs| !subs.is_empty()),
+                            |this, subs| {
+                                this.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.dim_fg)
+                                        .truncate()
+                                        .child(subs),
+                                )
+                            },
+                        ),
+                );
+            if let Some(button) = menu_button {
+                row = row.child(button);
+            }
+            list = list.child(row);
+        }
+        section = section.child(list);
+        section.into_any_element()
+    }
+
+    fn render_results(&self, query: &str, results: &SearchResults, compact: bool, theme: &AppTheme, cx: &mut Context<Self>) -> AnyElement {
         let mut all: Vec<MediaItem> = Vec::new();
-        let has_top = results.top_result.is_some();
-        let more = |filter| results.more_for(filter);
-        let (more_songs, more_artists, more_playlists, more_albums) = (more(SearchFilter::Songs), more(SearchFilter::Artists), more(SearchFilter::CommunityPlaylists), more(SearchFilter::Albums));
         if let Some(top) = &results.top_result {
             all.push(top.clone());
         }
-        all.extend(results.items);
-        self.last_results.replace(all.clone());
+        all.extend(results.items.iter().cloned());
         if all.is_empty() {
-            self.results_stack.add_named(&adw::StatusPage::builder().icon_name("system-search-symbolic").title(tr!("No results")).description(tr!("Nothing found for \"{query}\"", query)).build(), Some("empty"));
-            self.results_stack.set_visible_child_name("empty");
-            return;
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(status_block(
+                    IconName::Search,
+                    tr!("No results"),
+                    format!("Nothing found for \"{query}\""),
+                    theme,
+                    None,
+                ))
+                .into_any_element();
         }
 
-        let group = adw::ToggleGroup::builder().css_classes(["round"]).build();
-        self.toggle_container.append(&group);
-        let compact = self.ctx.compact.get();
-        let mut first_id: Option<&str> = None;
-        let mut make_tab = |name: &str, id: &'static str, compact_name: &str| -> gtk::Box {
-            let page_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(if compact { SECTION_SPACING_COMPACT } else { SECTION_SPACING }).margin_top(16).margin_bottom(24).margin_start(12).margin_end(12).build();
-            self.results_stack.add_named(&page_box, Some(id));
-            group.add(adw::Toggle::builder().name(id).label(if compact { compact_name } else { name }).build());
-            if first_id.is_none() {
-                first_id = Some(id);
-            }
-            page_box
-        };
+        let songs: Vec<MediaItem> = all.iter().filter(|item| item.kind == ItemKind::Song).cloned().collect();
+        let artists: Vec<MediaItem> = all.iter().filter(|item| item.kind == ItemKind::Artist).cloned().collect();
+        let playlists: Vec<MediaItem> = all.iter().filter(|item| item.kind == ItemKind::Playlist).cloned().collect();
+        let albums: Vec<MediaItem> = all.iter().filter(|item| item.kind == ItemKind::Album).cloned().collect();
+        let videos_all: Vec<MediaItem> = all.iter().filter(|item| item.kind == ItemKind::Video).cloned().collect();
+        let (episodes, videos): (Vec<MediaItem>, Vec<MediaItem>) = videos_all
+            .into_iter()
+            .partition(|item| item.item_type.as_deref() == Some("Episode"));
 
-        let songs: Vec<MediaItem> = all.iter().filter(|r| r.kind == ItemKind::Song).cloned().collect();
-        let artists: Vec<MediaItem> = all.iter().filter(|r| r.kind == ItemKind::Artist).cloned().collect();
-        let playlists: Vec<MediaItem> = all.iter().filter(|r| r.kind == ItemKind::Playlist).cloned().collect();
-        let albums: Vec<MediaItem> = all.iter().filter(|r| r.kind == ItemKind::Album).cloned().collect();
-        let videos: Vec<MediaItem> = all.iter().filter(|r| r.kind == ItemKind::Video).cloned().collect();
-
-        let main = make_tab(&tr!("Main"), "main", &tr!("Main"));
-        // Only a card YouTube sent as the top result earns the heading.
-        let rest = if has_top {
-            self.add_result_section(&main, &tr!("Top Result"), query, &all[..1]);
-            &all[1..]
-        } else {
-            &all[..]
-        };
-        if !rest.is_empty() {
-            self.add_result_section(&main, &tr!("Relevant Results"), query, rest);
-        }
+        let mut tabs: Vec<(SearchTab, String)> = vec![(SearchTab::Main, tr!("Main"))];
         if !songs.is_empty() {
-            let tab = make_tab(&tr!("Songs"), "songs", &tr!("Songs"));
-            self.add_paged_section(&tab, &tr!("Songs"), query, &songs, SearchFilter::Songs, more_songs);
+            tabs.push((SearchTab::Songs, tr!("Songs")));
         }
         if !artists.is_empty() {
-            let tab = make_tab(&tr!("Artists"), "artists", &tr!("Artists"));
-            self.add_paged_section(&tab, &tr!("Artists"), query, &artists, SearchFilter::Artists, more_artists);
+            tabs.push((SearchTab::Artists, tr!("Artists")));
         }
         if !playlists.is_empty() {
-            let tab = make_tab(&tr!("Community Playlists"), "playlists", &tr!("Playlists"));
-            self.add_paged_section(&tab, &tr!("Playlists"), query, &playlists, SearchFilter::CommunityPlaylists, more_playlists);
+            tabs.push((SearchTab::Playlists, if compact { tr!("Playlists") } else { tr!("Community Playlists") }));
         }
-        if !albums.is_empty() || !videos.is_empty() {
-            let tab = make_tab(&tr!("Other results"), "others", &tr!("Other"));
-            if !albums.is_empty() {
-                self.add_paged_section(&tab, &tr!("Albums"), query, &albums, SearchFilter::Albums, more_albums);
-            }
-            // Episodes sit apart from music videos, under the heading Python gave them.
-            let (episodes, videos): (Vec<MediaItem>, Vec<MediaItem>) = videos.into_iter().partition(|v| v.item_type.as_deref() == Some("Episode"));
-            if !videos.is_empty() {
-                self.add_result_section(&tab, &tr!("Videos"), query, &videos);
-            }
-            if !episodes.is_empty() {
-                self.add_result_section(&tab, &tr!("More results"), query, &episodes);
-            }
+        if !albums.is_empty() || !videos.is_empty() || !episodes.is_empty() {
+            tabs.push((SearchTab::Other, if compact { tr!("Other") } else { tr!("Other results") }));
         }
 
-        let results_stack = self.results_stack.clone();
-        group.connect_active_name_notify(move |g| {
-            if let Some(name) = g.active_name() {
-                results_stack.set_visible_child_name(&name);
-            }
-        });
-        if let Some(id) = first_id {
-            group.set_active_name(Some(id));
-            self.results_stack.set_visible_child_name(id);
-        }
-        self.toggle_group.replace(Some(group));
-    }
-
-    /// Same path a click on the first song row takes. Used by the demo.
-    pub fn activate_first_playable(&self) -> bool {
-        let results = self.last_results.borrow();
-        let pool: Vec<MediaItem> = results.iter().filter(|i| i.kind.is_playable()).cloned().collect();
-        match pool.first() {
-            Some(item) => {
-                tracing::info!(title = %item.title, id = %item.id, "activating first search result");
-                activate_item(&self.ctx, item, &pool, &search_queue_title(self.current_query.borrow().as_deref().unwrap_or_default()));
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn add_result_section(self: &Rc<Self>, parent: &gtk::Box, title: &str, query: &str, items: &[MediaItem]) {
-        self.add_song_list(parent, title, &search_queue_title(query), items, &self.song_rows);
-    }
-
-    /// A section of one kind of result: the first page YouTube sent, about
-    /// twenty rows, and Show More under them for as long as it has another page.
-    fn add_paged_section(self: &Rc<Self>, parent: &gtk::Box, title: &str, query: &str, items: &[MediaItem], filter: SearchFilter, more: Option<String>) {
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        section.append(&heading(title));
-        let list = gtk::ListBox::builder().css_classes(["boxed-list", "songs-list"]).selection_mode(gtk::SelectionMode::None).build();
-        // Shared with the row click: a song from a later page queues every row above it too.
-        let shown = Rc::new(RefCell::new(Vec::<MediaItem>::new()));
-        let append = {
-            let (weak, list, shown) = (Rc::downgrade(self), list.clone(), shown.clone());
-            move |items: Vec<MediaItem>| -> usize {
-                let Some(page) = weak.upgrade() else { return 0 };
-                let mut added = 0;
-                for item in items {
-                    if shown.borrow().iter().any(|s| s.id == item.id) {
-                        continue;
-                    }
-                    if item.kind.is_playable() {
-                        let row = SongRow::new(page.ctx.clone());
-                        row.set_search_style(true);
-                        row.bind(&item, None);
-                        list.append(row.widget());
-                        page.song_rows.borrow_mut().push(row);
-                    } else {
-                        let subtitle = search_subtitle(&item);
-                        let (row, _) = song_row_with_subtitle(&page.ctx, &item, Some(&subtitle));
-                        attach_item_menu(&page.ctx, &row, item.clone());
-                        list.append(&row);
-                    }
-                    shown.borrow_mut().push(item);
-                    added += 1;
-                }
-                added
-            }
-        };
-        append(items.to_vec());
-        {
-            let (ctx, shown, from) = (self.ctx.clone(), shown.clone(), search_queue_title(query));
-            list.connect_row_activated(move |_, row| {
-                let shown = shown.borrow().clone();
-                if let Some(item) = shown.get(row.index().max(0) as usize) {
-                    let pool: Vec<MediaItem> = shown.iter().filter(|i| i.kind.is_playable()).cloned().collect();
-                    activate_item(&ctx, item, &pool, &from);
-                }
+        let mut tabs_row = div().w_full().flex().flex_row().items_center().gap(px(8.0));
+        for (tab, label) in tabs {
+            let active = self.search_tab == tab;
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.search_tab = tab;
+                cx.notify();
             });
+            tabs_row = tabs_row.child(
+                div()
+                    .id(format!("search-tab-{}", tab.key()))
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .bg(if active { theme.accent } else { theme.card_bg })
+                    .text_color(if active { theme.accent_fg } else { theme.fg })
+                    .on_click(click)
+                    .child(label),
+            );
         }
-        section.append(&list);
 
-        let button = gtk::Button::builder().label(tr!("Show More")).css_classes(["pill"]).halign(gtk::Align::Center).margin_top(12).visible(more.is_some()).build();
-        let token = Rc::new(RefCell::new(more));
-        let (weak, query) = (Rc::downgrade(self), query.to_owned());
-        button.connect_clicked(move |button| {
-            let (Some(page), Some(next)) = (weak.upgrade(), token.borrow_mut().take()) else { return };
-            button.set_sensitive(false);
-            button.set_label(&tr!("Loading…"));
-            let api = page.ctx.net.client().api();
-            let wanted = query.clone();
-            let retry = next.clone();
-            let handle = page.ctx.net.spawn(async move { search_more(&*api, &wanted, filter, &next).await });
-            let (button, token, append) = (button.clone(), token.clone(), append.clone());
-            glib::spawn_future_local(async move {
-                let more = match handle.await {
-                    // A page of rows already shown is the end, whatever token came with it.
-                    Ok(Ok(results)) => results.more_for(filter).filter(|_| append(results.items) > 0),
-                    // The same page can be asked for again.
-                    Ok(Err(err)) => {
-                        tracing::warn!(%err, "more search results failed");
-                        toast(&button, &tr!("Could not load more results"));
-                        Some(retry)
-                    }
-                    Err(_) => Some(retry),
-                };
-                token.replace(more);
-                button.set_visible(token.borrow().is_some());
-                button.set_sensitive(true);
-                button.set_label(&tr!("Show More"));
-            });
-        });
-        section.append(&button);
-        parent.append(&section);
+        let gap = if compact { 16.0 } else { 24.0 };
+        let mut tab_content = div().w_full().flex().flex_col().gap(px(gap));
+        let queue_title = search_queue_title(query);
+        match self.search_tab {
+            SearchTab::Main => {
+                if let Some(top) = &results.top_result {
+                    tab_content = tab_content.child(self.result_section(
+                        tr!("Top Result"),
+                        std::slice::from_ref(top),
+                        &queue_title,
+                        theme,
+                        cx,
+                        "search-top",
+                    ));
+                }
+                if !results.items.is_empty() {
+                    tab_content = tab_content.child(self.result_section(
+                        tr!("Relevant Results"),
+                        &results.items,
+                        &queue_title,
+                        theme,
+                        cx,
+                        "search-relevant",
+                    ));
+                }
+            }
+            SearchTab::Songs => {
+                if !songs.is_empty() {
+                    tab_content = tab_content.child(self.paged_section(
+                        tr!("Songs"),
+                        &songs,
+                        query,
+                        SearchFilter::Songs,
+                        results.more_for(SearchFilter::Songs),
+                        theme,
+                        cx,
+                        "search-songs",
+                    ));
+                }
+            }
+            SearchTab::Artists => {
+                if !artists.is_empty() {
+                    tab_content = tab_content.child(self.paged_section(
+                        tr!("Artists"),
+                        &artists,
+                        query,
+                        SearchFilter::Artists,
+                        results.more_for(SearchFilter::Artists),
+                        theme,
+                        cx,
+                        "search-artists",
+                    ));
+                }
+            }
+            SearchTab::Playlists => {
+                if !playlists.is_empty() {
+                    tab_content = tab_content.child(self.paged_section(
+                        tr!("Playlists"),
+                        &playlists,
+                        query,
+                        SearchFilter::CommunityPlaylists,
+                        results.more_for(SearchFilter::CommunityPlaylists),
+                        theme,
+                        cx,
+                        "search-playlists",
+                    ));
+                }
+            }
+            SearchTab::Other => {
+                if !albums.is_empty() {
+                    tab_content = tab_content.child(self.paged_section(
+                        tr!("Albums"),
+                        &albums,
+                        query,
+                        SearchFilter::Albums,
+                        results.more_for(SearchFilter::Albums),
+                        theme,
+                        cx,
+                        "search-albums",
+                    ));
+                }
+                if !videos.is_empty() {
+                    tab_content = tab_content.child(self.result_section(
+                        tr!("Videos"),
+                        &videos,
+                        &queue_title,
+                        theme,
+                        cx,
+                        "search-videos",
+                    ));
+                }
+                if !episodes.is_empty() {
+                    tab_content = tab_content.child(self.result_section(
+                        tr!("More results"),
+                        &episodes,
+                        &queue_title,
+                        theme,
+                        cx,
+                        "search-episodes",
+                    ));
+                }
+            }
+        }
+
+        let content = div()
+            .w_full()
+            .max_w(px(1024.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .px(px(12.0))
+            .py(px(16.0))
+            .child(tabs_row)
+            .child(tab_content);
+        div()
+            .id("explore-results-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().w_full().flex().justify_center().child(content))
+            .into_any_element()
     }
 
-    /// A boxed list: SongRow for songs and videos, the simple row for
-    /// collections. Activating a song queues every playable row of the
-    /// section, like on_row_activated. The feed and the result tabs keep
-    /// their rows in separate sinks, so reloading one leaves the other alone.
-    fn add_song_list(self: &Rc<Self>, parent: &gtk::Box, title: &str, queue_title: &str, items: &[MediaItem], rows: &RefCell<Vec<Rc<SongRow>>>) {
-        let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
-        section.append(&heading(title));
-        let list = gtk::ListBox::builder().css_classes(["boxed-list", "songs-list"]).selection_mode(gtk::SelectionMode::None).build();
-        let pool: Vec<MediaItem> = items.iter().filter(|i| i.kind.is_playable()).cloned().collect();
-        for item in items {
-            if item.kind.is_playable() {
-                let row = SongRow::new(self.ctx.clone());
-                row.set_search_style(true);
-                row.bind(item, None);
-                list.append(row.widget());
-                rows.borrow_mut().push(row);
+    fn result_section(
+        &self,
+        title: String,
+        items: &[MediaItem],
+        queue_title: &str,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title),
+            )
+            .child(self.result_list(items, queue_title, theme, cx, id_prefix));
+        section.into_any_element()
+    }
+
+    fn paged_section(
+        &self,
+        title: String,
+        items: &[MediaItem],
+        query: &str,
+        filter: SearchFilter,
+        more_token: Option<String>,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let queue_title = search_queue_title(query);
+        let mut section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.fg)
+                    .child(title),
+            )
+            .child(self.result_list(items, &queue_title, theme, cx, id_prefix));
+        if let Some(token) = more_token {
+            let loading = self.more_loading == Some(filter);
+            let label = if loading { tr!("Loading…") } else { tr!("Show More") };
+            let token_c = token.clone();
+            let hover = theme.card_hover;
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.load_more(filter, token_c.clone(), cx);
+            });
+            section = section.child(
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .id(format!("{id_prefix}-more"))
+                        .px(px(18.0))
+                        .py(px(8.0))
+                        .rounded_full()
+                        .bg(theme.card_bg)
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .text_color(theme.fg)
+                        .hover(move |style| style.bg(hover))
+                        .on_click(click)
+                        .child(label),
+                ),
+            );
+        }
+        section.into_any_element()
+    }
+
+    fn result_list(
+        &self,
+        items: &[MediaItem],
+        queue_title: &str,
+        theme: &AppTheme,
+        cx: &mut Context<Self>,
+        id_prefix: &str,
+    ) -> AnyElement {
+        let pool = playable_pool(items);
+        let mut list = div()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                list = list.child(div().w_full().h(px(1.0)).bg(theme.border));
+            }
+            let item_c = item.clone();
+            let pool_c = pool.clone();
+            let queue_c = queue_title.to_owned();
+            let click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                activate_item(&this.core, &this.root, &item_c, &pool_c, &queue_c, cx);
+                cx.notify();
+            });
+            let menu = item_context_menu(&self.core, &self.root, item, &pool, queue_title, None, false);
+            let playable = item.kind.is_playable();
+            let subtitle = search_subtitle(item);
+            let like = if playable {
+                let status = effective_like_status(&self.core, item);
+                let like_item = item.clone();
+                let like_click = cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    toggle_like(&this.core, &like_item);
+                    cx.notify();
+                });
+                Some(like_button_el(format!("{id_prefix}-like-{idx}"), status, theme, like_click))
             } else {
-                let subtitle = search_subtitle(item);
-                let (row, _) = song_row_with_subtitle(&self.ctx, item, Some(&subtitle));
-                attach_item_menu(&self.ctx, &row, item.clone());
-                list.append(&row);
-            }
+                None
+            };
+            let menu_button = if item.id.is_empty() {
+                None
+            } else {
+                Some(item_menu_button(
+                    format!("{id_prefix}-menu-{idx}"),
+                    &self.core,
+                    &self.root,
+                    item,
+                    &pool,
+                    queue_title,
+                    None,
+                    false,
+                    theme,
+                ))
+            };
+            list = list.child(list_row(
+                &self.core,
+                item,
+                &subtitle,
+                false,
+                playable,
+                theme,
+                format!("{id_prefix}-row-{idx}-{}", item.id),
+                click,
+                menu,
+                like,
+                menu_button,
+            ));
         }
-        let ctx = self.ctx.clone();
-        let (items_c, from) = (items.to_vec(), queue_title.to_owned());
-        list.connect_row_activated(move |_, row| {
-            if let Some(item) = items_c.get(row.index().max(0) as usize) {
-                activate_item(&ctx, item, &pool, &from);
+        list.into_any_element()
+    }
+
+    fn load_more(&mut self, filter: SearchFilter, token: String, cx: &mut Context<Self>) {
+        if self.more_loading.is_some() {
+            return;
+        }
+        let Some(query) = self.current_query.clone() else { return };
+        self.more_loading = Some(filter);
+        cx.notify();
+        let my_gen = self.search_gen;
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let query_c = query.clone();
+        let handle = self.core.net.spawn(async move { search::search_more(&*api, &query_c, filter, &token).await });
+        let root = self.root.clone();
+        let wanted = query.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let toast: Option<String> = this
+                .update(cx, |this, cx| {
+                    if this.search_gen != my_gen || this.current_query.as_deref() != Some(wanted.as_str()) {
+                        return None;
+                    }
+                    this.more_loading = None;
+                    match outcome {
+                        Ok(Ok(more)) => {
+                            let next_token = more.more_for(filter);
+                            let mut added = 0usize;
+                            if let Some(data) = this.search_results.as_mut() {
+                                for item in more.items {
+                                    if !data.items.iter().any(|existing| existing.id == item.id) {
+                                        data.items.push(item);
+                                        added += 1;
+                                    }
+                                }
+                                let next = next_token.filter(|_| added > 0);
+                                data.more.retain(|(existing_filter, _)| *existing_filter != filter);
+                                if let Some(token) = next {
+                                    data.more.push((filter, token));
+                                }
+                            }
+                            cx.notify();
+                            None
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "more search results failed");
+                            cx.notify();
+                            Some(tr!("Could not load more results"))
+                        }
+                        Err(_) => {
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(message) = toast {
+                let _ = cx.update(|cx| {
+                    root.update(cx, |root, cx| root.toast(message, cx));
+                });
             }
-        });
-        section.append(&list);
-        parent.append(&section);
+        })
+        .detach();
     }
 }
 
-/// What the queue header says for songs started from the results of a search.
-fn search_queue_title(query: &str) -> String {
-    // Translators: the name of a queue started from the search results, {query} is what was searched for.
-    tr!("Search: {query}", query = query.trim())
+impl Render for ExplorePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme_for(cx);
+        let compact = window.viewport_size().width < px(500.0);
+
+        if self.current_query.is_some() {
+            if self.search_loading {
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(spinner(&theme))
+                    .child(muted(tr!("Searching…"), 14.0, &theme))
+                    .into_any_element();
+            }
+            if let (Some(query), Some(results)) = (self.current_query.as_deref(), self.search_results.as_ref()) {
+                return self.render_results(query, results, compact, &theme, cx).into_any_element();
+            }
+            return div().size_full().into_any_element();
+        }
+
+        if self.explore_loading && self.data.is_none() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(spinner(&theme))
+                .child(muted(tr!("Loading…"), 14.0, &theme))
+                .into_any_element();
+        }
+        if let Some(error) = self.explore_error.as_deref() {
+            let offline = error == "offline";
+            let (leading, title, description) = if offline {
+                (
+                    IconName::WifiOff,
+                    tr!("You're offline"),
+                    tr!("Explore requires an internet connection.\nYour downloaded songs are still available."),
+                )
+            } else {
+                (IconName::TriangleAlert, tr!("Couldn't load Explore"), tr!("Try refreshing in a moment."))
+            };
+            let action = (!offline).then(|| self.retry_action(&theme, cx));
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(status_block(leading, title, description, &theme, action))
+                .into_any_element();
+        }
+        if let Some(data) = self.data.as_ref() {
+            return self.render_explore_feed(data, compact, &theme, cx).into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(spinner(&theme))
+            .child(muted(tr!("Loading…"), 14.0, &theme))
+            .into_any_element()
+    }
 }
 
-fn heading(title: &str) -> gtk::Label {
-    gtk::Label::builder().label(title).css_classes(["heading"]).halign(gtk::Align::Start).build()
-}
-
-/// The first `limit` items of a shelf, what update_explore_ui sliced off.
 fn capped(items: &[MediaItem], limit: usize) -> &[MediaItem] {
     &items[..items.len().min(limit)]
 }
 
-/// The centred icon, title and caption the Python explore page builds inline
-/// for its offline and retry states.
-fn status_box(icon: &str, title: &str, subtitle: Option<&str>) -> gtk::Box {
-    let status = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).valign(gtk::Align::Center).halign(gtk::Align::Center).vexpand(true).build();
-    status.append(&gtk::Image::builder().icon_name(icon).pixel_size(48).css_classes(["dim-label"]).build());
-    status.append(&gtk::Label::builder().label(title).css_classes(["title-3"]).build());
-    if let Some(subtitle) = subtitle {
-        status.append(&gtk::Label::builder().label(subtitle).css_classes(["dim-label"]).justify(gtk::Justification::Center).build());
-    }
-    status
+fn search_queue_title(query: &str) -> String {
+    tr!("Search: {query}", query = query.trim())
 }
 
-/// Downloads whose title, artist or album contains the query, as song results.
+fn search_subtitle(item: &MediaItem) -> String {
+    let detail = match item.kind {
+        ItemKind::Artist => item.subscribers.clone().unwrap_or_default(),
+        ItemKind::Song | ItemKind::Video => {
+            let mut text = item.artists_text();
+            if let Some(album) = &item.album {
+                if !album.name.is_empty() {
+                    text = if text.is_empty() { album.name.clone() } else { format!("{text} • {}", album.name) };
+                }
+            }
+            text
+        }
+        ItemKind::Album => item.artists_text(),
+        ItemKind::Playlist => match (&item.count, &item.views) {
+            (Some(count), _) if !count.is_empty() => tr!("{count} songs", count),
+            (_, Some(views)) => views.clone(),
+            _ => item.artists_text(),
+        },
+    };
+    let kind = item.kind_word();
+    if detail.is_empty() { kind } else { format!("{kind} • {detail}") }
+}
+
 fn local_results(downloads: &[crate::downloads::store::Entry], query: &str) -> Vec<MediaItem> {
     let needle = query.to_lowercase();
     downloads
         .iter()
-        .filter(|d| [&d.title, &d.artist, &d.album].iter().any(|field| field.to_lowercase().contains(&needle)))
-        .map(|d| MediaItem {
+        .filter(|entry| {
+            [&entry.title, &entry.artist, &entry.album]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&needle))
+        })
+        .map(|entry| MediaItem {
             kind: ItemKind::Song,
-            id: d.video_id.clone(),
-            title: d.title.clone(),
-            artists: vec![crate::model::Person { name: d.artist.clone(), id: (!d.artist_id.is_empty()).then(|| d.artist_id.clone()) }],
-            album: (!d.album.is_empty()).then(|| crate::model::Named { name: d.album.clone(), id: (!d.album_id.is_empty()).then(|| d.album_id.clone()) }),
-            thumb: (!d.thumbnail_url.is_empty()).then(|| d.thumbnail_url.clone()),
-            duration_seconds: d.duration_seconds,
-            like_status: Some(d.like_status),
+            id: entry.video_id.clone(),
+            title: entry.title.clone(),
+            artists: vec![Person {
+                name: entry.artist.clone(),
+                id: (!entry.artist_id.is_empty()).then(|| entry.artist_id.clone()),
+            }],
+            album: (!entry.album.is_empty()).then(|| Named {
+                name: entry.album.clone(),
+                id: (!entry.album_id.is_empty()).then(|| entry.album_id.clone()),
+            }),
+            thumb: (!entry.thumbnail_url.is_empty()).then(|| entry.thumbnail_url.clone()),
+            duration_seconds: entry.duration_seconds,
+            like_status: Some(entry.like_status),
             ..MediaItem::default()
         })
         .collect()

@@ -1,875 +1,425 @@
-//! Bottom player bar. Port of ui/player_bar.py on top of PlayerState bindings.
-//!
-//! No signal from the audio thread reaches this file. Every visual follows a
-//! property on `PlayerState`; every button calls a method on `Player`.
+//! Bottom transport bar: now playing summary, seek, transport, like, volume,
+//! queue toggle and expand toggle.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::Selectable as _;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
-use gtk::{gdk, glib, prelude::*};
-
+use crate::core::CoreRef;
 use crate::model::{LikeStatus, PlaybackStatus, VideoId};
-use crate::net::NetHandle;
-use crate::player::Player;
-use crate::state::PlayerState;
-use crate::ui::cover::CoverImage;
+use crate::state::PlayerEvent;
+use crate::ui::components::*;
+use crate::ui::cover::cover_art;
+use crate::ui::root::AppRoot;
+use crate::ui::theme;
 use crate::ui::format_time;
-use crate::ui::like_button::LikeButton;
-use crate::ui::widgets::sheet_stack::{watch_drag, SheetDrag};
-use crate::ui::marquee::MarqueeLabel;
-
-/// Position updates are ignored this long after a user seek, until the pipeline catches up.
-const SEEK_GUARD: Duration = Duration::from_millis(800);
-const SCROLL_SEEK_STEP: f64 = 2.0;
-const SWIPE_COOLDOWN: Duration = Duration::from_millis(500);
-
-/// Callbacks the window provides. Artist and album carry (id, name).
-pub struct PlayerBarCallbacks {
-    pub on_artist_click: Rc<dyn Fn(Option<String>, String)>,
-    pub on_album_click: Rc<dyn Fn(Option<String>, String)>,
-    pub on_queue_click: Rc<dyn Fn()>,
-    pub on_expand: Rc<dyn Fn()>,
-}
-
-/// Queue and expand handlers the window swaps in once it exists.
-#[derive(Default)]
-struct LateCallbacks {
-    on_queue_click: RefCell<Option<Rc<dyn Fn()>>>,
-    on_expand: RefCell<Option<Rc<dyn Fn()>>>,
-    on_drag: RefCell<Option<Rc<dyn Fn(SheetDrag)>>>,
-}
 
 pub struct PlayerBar {
-    root: gtk::Box,
-    content_box: gtk::Box,
-    controls_box: gtk::Box,
-    scale: gtk::Scale,
-    timings: gtk::Label,
-    prev_btn: gtk::Button,
-    play_btn: gtk::Button,
-    play_stack: gtk::Stack,
-    play_icon: gtk::Image,
-    next_btn: gtk::Button,
-    volume_container: gtk::Box,
-    volume_btn: gtk::Button,
-    volume_scale: gtk::Scale,
-    queue_btn: gtk::ToggleButton,
-    like: Rc<LikeButton>,
-    overflow_btn: gtk::MenuButton,
-    overflow_box: gtk::Box,
-    expand_btn: gtk::Button,
-    cover: Rc<CoverImage>,
-    title: Rc<MarqueeLabel>,
-    artists_box: gtk::Box,
-    player: Rc<Player>,
-    callbacks: PlayerBarCallbacks,
-    late: LateCallbacks,
-    compact: Cell<bool>,
-    sheet_bar: Cell<bool>,
-    last_seek: Cell<Option<Instant>>,
-    scroll_seek: RefCell<Option<glib::SourceId>>,
-    updating_volume: Cell<bool>,
-    skip_cooldown: Cell<bool>,
-    last_responsive_width: Cell<i32>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    seek: Entity<SliderState>,
+    volume: Entity<SliderState>,
+    seeking: bool,
+    seeking_position: f64,
+    last_duration: f32,
+    _subs: Vec<Subscription>,
 }
 
 impl PlayerBar {
-    pub fn new(player: Rc<Player>, net: NetHandle, callbacks: PlayerBarCallbacks) -> Rc<Self> {
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .css_classes(["player-bar"])
-            .build();
+    pub fn new(core: CoreRef, root: Entity<AppRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = core.player.state();
+        let duration = state.duration().max(1.0) as f32;
+        let seek = cx.new(|_| SliderState::new().min(0.0).max(duration).step(0.1).default_value(state.position().min(duration as f64) as f32));
+        let volume = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value((state.volume() * 100.0) as f32));
 
-        let scale = gtk::Scale::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .hexpand(true)
-            .css_classes(["player-scale"])
-            .build();
-        scale.set_range(0.0, 100.0);
-        root.append(&scale);
-
-        let content_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
-            .margin_top(8)
-            .margin_bottom(12)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        root.append(&content_box);
-
-        // Cover, click opens the album.
-        let cover = CoverImage::new(net, 48);
-        let cover_wrapper = gtk::Box::builder()
-            .overflow(gtk::Overflow::Hidden)
-            .css_classes(["player-bar-cover"])
-            .build();
-        cover_wrapper.append(cover.widget());
-        let cover_btn = gtk::Button::builder()
-            .css_classes(["flat", "link-btn"])
-            .has_frame(false)
-            .child(&cover_wrapper)
-            .build();
-        content_box.append(&cover_btn);
-
-        // Title marquee plus one link button per artist.
-        let meta_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .build();
-        let title = MarqueeLabel::new();
-        title.set_label(&tr!("Not Playing"));
-        title.add_css_class("heading");
-        let artists_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(2)
-            .halign(gtk::Align::Start)
-            .build();
-        meta_box.append(title.widget());
-        meta_box.append(&artists_box);
-        content_box.append(&meta_box);
-
-        // Transport controls.
-        let controls_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .valign(gtk::Align::Center)
-            .build();
-
-        let timings = gtk::Label::builder()
-            .label("0:00 / 0:00")
-            .css_classes(["caption", "numeric"])
-            .valign(gtk::Align::Center)
-            .build();
-        controls_box.append(&timings);
-
-        let prev_btn = flat_button("media-skip-backward-symbolic", &tr!("Previous"));
-        controls_box.append(&prev_btn);
-
-        let play_stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .transition_duration(150)
-            .build();
-        let play_icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
-        play_stack.add_named(&play_icon, Some("icon"));
-        let spinner = adw::Spinner::new();
-        spinner.set_size_request(16, 16);
-        play_stack.add_named(&spinner, Some("spinner"));
-        let play_btn = gtk::Button::builder()
-            .css_classes(["circular"])
-            .valign(gtk::Align::Center)
-            .child(&play_stack)
-            .tooltip_text(tr!("Play"))
-            .build();
-        controls_box.append(&play_btn);
-
-        let next_btn = flat_button("media-skip-forward-symbolic", &tr!("Next"));
-        controls_box.append(&next_btn);
-
-        // Volume: button plus a slider that slides out on hover.
-        let volume_btn = flat_button("audio-volume-high-symbolic", &tr!("Mute"));
-        let volume_scale = gtk::Scale::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .width_request(80)
-            .build();
-        volume_scale.set_range(0.0, 1.0);
-        volume_scale.set_value(1.0);
-        let volume_revealer = gtk::Revealer::builder()
-            .transition_type(gtk::RevealerTransitionType::SlideRight)
-            .transition_duration(250)
-            .child(&volume_scale)
-            .build();
-        let volume_container = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .valign(gtk::Align::Center)
-            .build();
-        volume_container.append(&volume_btn);
-        volume_container.append(&volume_revealer);
-        let hover = gtk::EventControllerMotion::new();
-        hover.connect_enter(glib::clone!(
-            #[weak]
-            volume_revealer,
-            move |_, _, _| volume_revealer.set_reveal_child(true)
-        ));
-        hover.connect_leave(glib::clone!(
-            #[weak]
-            volume_revealer,
-            move |_| volume_revealer.set_reveal_child(false)
-        ));
-        volume_container.add_controller(hover);
-        controls_box.append(&volume_container);
-
-        // Like sits before the queue toggle, the order the expanded player uses.
-        let like = LikeButton::new(player.clone());
-        like.widget().remove_css_class("circular");
-        like.widget().set_visible(false);
-        controls_box.append(like.widget());
-
-        let queue_btn = gtk::ToggleButton::builder()
-            .icon_name("music-queue-symbolic")
-            .css_classes(["flat"])
-            .valign(gtk::Align::Center)
-            .tooltip_text(tr!("Toggle Queue"))
-            .build();
-        controls_box.append(&queue_btn);
-
-        // Overflow popover receives controls the responsive tick folds away.
-        let overflow_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(6)
-            .margin_end(6)
-            .build();
-        let overflow_popover = gtk::Popover::builder().child(&overflow_box).build();
-        let overflow_btn = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .css_classes(["flat"])
-            .valign(gtk::Align::Center)
-            .tooltip_text(tr!("More"))
-            .visible(false)
-            .build();
-        overflow_btn.set_popover(Some(&overflow_popover));
-        controls_box.append(&overflow_btn);
-
-        let expand_btn = flat_button("go-up-symbolic", &tr!("Expand player"));
-        controls_box.append(&expand_btn);
-
-        content_box.append(&controls_box);
-
-        let bar = Rc::new(Self {
-            root,
-            content_box,
-            controls_box,
-            scale,
-            timings,
-            prev_btn,
-            play_btn,
-            play_stack,
-            play_icon,
-            next_btn,
-            volume_container,
-            volume_btn,
-            volume_scale,
-            queue_btn,
-            like,
-            overflow_btn,
-            overflow_box,
-            expand_btn,
-            cover,
-            title,
-            artists_box,
-            player,
-            callbacks,
-            late: LateCallbacks::default(),
-            compact: Cell::new(false),
-            sheet_bar: Cell::new(false),
-            last_seek: Cell::new(None),
-            scroll_seek: RefCell::new(None),
-            updating_volume: Cell::new(false),
-            skip_cooldown: Cell::new(false),
-            last_responsive_width: Cell::new(-1),
-        });
-
-        bar.bind_state();
-        bar.connect_controls(&cover_btn);
-        bar.connect_gestures();
-        bar.refresh_controls();
-        bar.refresh_metadata();
-
-        let weak = Rc::downgrade(&bar);
-        bar.root
-            .add_tick_callback(move |_, _| match weak.upgrade() {
-                Some(bar) => {
-                    bar.responsive_tick();
-                    glib::ControlFlow::Continue
+        let mut subs = Vec::new();
+        {
+            let player = core.player.clone();
+            subs.push(cx.subscribe_in(&seek, window, move |this, _slider, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(value) => {
+                    this.seeking = true;
+                    this.seeking_position = f64::from(value.start());
+                    cx.notify();
                 }
-                None => glib::ControlFlow::Break,
-            });
-        bar
-    }
-
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
-    }
-
-    pub fn cover_url(&self) -> Option<String> {
-        self.cover.url()
-    }
-
-    pub fn set_on_queue_click(&self, f: impl Fn() + 'static) {
-        self.late.on_queue_click.replace(Some(Rc::new(f)));
-    }
-
-    pub fn set_on_expand(&self, f: impl Fn() + 'static) {
-        self.late.on_expand.replace(Some(Rc::new(f)));
-    }
-
-    /// Desktop: an upward drag on the bar, for the window to pull the player view up with.
-    pub fn set_on_drag(&self, f: impl Fn(SheetDrag) + 'static) {
-        self.late.on_drag.replace(Some(Rc::new(f)));
-    }
-
-    fn queue_click(&self) {
-        match self.late.on_queue_click.borrow().as_ref() {
-            Some(f) => f(),
-            None => (self.callbacks.on_queue_click)(),
-        }
-    }
-
-    fn expand(&self) {
-        match self.late.on_expand.borrow().as_ref() {
-            Some(f) => f(),
-            None => (self.callbacks.on_expand)(),
-        }
-    }
-
-    pub fn set_queue_active(&self, active: bool) {
-        if self.queue_btn.is_active() != active {
-            self.queue_btn.set_active(active);
-        }
-    }
-
-    /// Flip the expand chevron: down while the cover view is open.
-    pub fn set_expanded(&self, expanded: bool) {
-        if expanded {
-            self.expand_btn.set_icon_name("go-down-symbolic");
-            self.expand_btn.set_tooltip_text(Some(&tr!("Collapse player")));
-        } else {
-            self.expand_btn.set_icon_name("go-up-symbolic");
-            self.expand_btn.set_tooltip_text(Some(&tr!("Expand player")));
-        }
-    }
-
-    /// The bar is AdwBottomSheet's bottom bar: tap and drag-up stand down.
-    pub fn set_sheet_bar(&self, enabled: bool) {
-        self.sheet_bar.set(enabled);
-        if enabled {
-            self.root.add_css_class("sheet-bar");
-        } else {
-            self.root.remove_css_class("sheet-bar");
-        }
-    }
-
-    /// Mobile layout: only cover, meta, play and like stay inline.
-    pub fn set_compact(&self, compact: bool) {
-        self.compact.set(compact);
-        self.last_responsive_width.set(-1);
-        if compact {
-            for control in self.responsive_order() {
-                self.set_control_location(&control, true);
-            }
-            self.overflow_btn.set_visible(false);
-            self.root.add_css_class("compact");
-            self.scale.add_css_class("compact");
-        } else {
-            self.root.remove_css_class("compact");
-            self.scale.remove_css_class("compact");
-            self.like
-                .widget()
-                .set_visible(!self.state().video_id().is_empty());
-        }
-        for w in [
-            self.timings.upcast_ref::<gtk::Widget>(),
-            self.prev_btn.upcast_ref(),
-            self.next_btn.upcast_ref(),
-            self.volume_container.upcast_ref(),
-            self.queue_btn.upcast_ref(),
-            self.expand_btn.upcast_ref(),
-        ] {
-            w.set_visible(!compact);
-        }
-        let margin = 10;
-        self.content_box.set_margin_start(margin);
-        self.content_box.set_margin_end(margin);
-        self.content_box.set_margin_top(margin);
-        self.content_box.set_margin_bottom(margin);
-        self.content_box.set_spacing(margin);
-        self.controls_box.set_spacing(margin);
-    }
-
-    fn state(&self) -> &PlayerState {
-        self.player.state()
-    }
-
-    // -- state to widgets -------------------------------------------------
-
-    fn bind_state(self: &Rc<Self>) {
-        let state = self.state();
-
-        for prop in [
-            "title",
-            "artist",
-            "thumbnail-url",
-            "video-id",
-            "like-status",
-        ] {
-            let weak = Rc::downgrade(self);
-            state.connect_notify_local(Some(prop), move |_, _| {
-                if let Some(bar) = weak.upgrade() {
-                    bar.refresh_metadata();
+                SliderEvent::Release(value) => {
+                    let position = f64::from(value.start());
+                    this.seeking = false;
+                    this.seeking_position = position;
+                    player.seek(position);
+                    cx.notify();
                 }
-            });
+            }));
         }
-        for prop in ["status", "duration", "queue-length", "live"] {
-            let weak = Rc::downgrade(self);
-            state.connect_notify_local(Some(prop), move |_, _| {
-                if let Some(bar) = weak.upgrade() {
-                    bar.refresh_controls();
-                }
-            });
+        {
+            let player = core.player.clone();
+            subs.push(cx.subscribe_in(&volume, window, move |_this, _slider, event: &SliderEvent, _window, _cx| {
+                let value = match event {
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => value.start(),
+                };
+                player.set_volume(f64::from(value) / 100.0);
+            }));
         }
-        let weak = Rc::downgrade(self);
-        state.connect_notify_local(Some("position"), move |_, _| {
-            if let Some(bar) = weak.upgrade() {
-                bar.refresh_position();
-            }
-        });
-        for prop in ["volume", "muted"] {
-            let weak = Rc::downgrade(self);
-            state.connect_notify_local(Some(prop), move |_, _| {
-                if let Some(bar) = weak.upgrade() {
-                    bar.refresh_volume();
-                }
-            });
-        }
-        self.refresh_volume();
-    }
-
-    /// Title, artist links, cover and like button from the current track.
-    fn refresh_metadata(&self) {
-        let state = self.state();
-        let title = state.title();
-        self.title.set_label(&if title.is_empty() {
-            tr!("Not Playing")
-        } else {
-            title.clone()
-        });
-
-        while let Some(child) = self.artists_box.first_child() {
-            self.artists_box.remove(&child);
-        }
-        let track = self.player.current_track();
-        let artists: Vec<(Option<String>, String)> =
-            match track.as_ref().filter(|t| !t.artists.is_empty()) {
-                Some(t) => t
-                    .artists
-                    .iter()
-                    .map(|a| (a.id.clone(), a.name.clone()))
-                    .collect(),
-                None => {
-                    let artist = state.artist();
-                    if artist.is_empty() && title.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![(
-                            None,
-                            if artist.is_empty() {
-                                tr!("Unknown Artist")
-                            } else {
-                                artist
-                            },
-                        )]
+        {
+            let player = core.player.clone();
+            subs.push(cx.subscribe_in(&core.hub, window, move |this, _hub, event: &PlayerEvent, window, cx| {
+                match event {
+                    PlayerEvent::Status | PlayerEvent::Position | PlayerEvent::Track | PlayerEvent::Queue | PlayerEvent::Auth => {
+                        let state = player.state();
+                        let duration = state.duration().max(0.0);
+                        if this.last_duration != duration as f32 {
+                            this.last_duration = duration as f32;
+                            this.seek.update(cx, |slider, cx| slider.set_max(duration.max(1.0) as f32, window, cx));
+                        }
+                        if !this.seeking {
+                            let pos = state.position().clamp(0.0, duration.max(0.0)) as f32;
+                            this.seek.update(cx, |slider, cx| slider.set_value(pos, window, cx));
+                        }
+                        if matches!(event, PlayerEvent::Status | PlayerEvent::Track) {
+                            this.seek.update(cx, |slider, cx| slider.set_max(duration.max(1.0) as f32, window, cx));
+                        }
                     }
+                    PlayerEvent::Volume => {
+                        let volume = (player.state().volume() * 100.0) as f32;
+                        this.volume.update(cx, |slider, cx| slider.set_value(volume, window, cx));
+                    }
+                    _ => {}
                 }
-            };
-        let count = artists.len();
-        for (i, (id, name)) in artists.into_iter().enumerate() {
-            // Ellipsized like the expanded player's: a long artist list must not
-            // widen the bar, and with it the window, past a phone screen.
-            let label = gtk::Label::builder()
-                .label(&name)
-                .css_classes(["caption"])
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            let btn = gtk::Button::builder()
-                .css_classes(["flat", "link-btn"])
-                .has_frame(false)
-                .child(&label)
-                .build();
-            btn.set_cursor(gdk::Cursor::from_name("pointer", None).as_ref());
-            let on_artist = self.callbacks.on_artist_click.clone();
-            btn.connect_clicked(move |_| on_artist(id.clone(), name.clone()));
-            self.artists_box.append(&btn);
-            if i + 1 < count {
-                self.artists_box.append(
-                    &gtk::Label::builder()
-                        .label(", ")
-                        .css_classes(["caption"])
-                        .build(),
-                );
-            }
+                cx.notify();
+            }));
         }
 
-        self.cover.load_track(&state.video_id(), &state.thumbnail_url());
+        Self {
+            core,
+            root,
+            seek,
+            volume,
+            seeking: false,
+            seeking_position: 0.0,
+            last_duration: duration,
+            _subs: subs,
+        }
+    }
 
+    fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        root.update(cx, |root, cx| {
+            let show = !root.is_queue_open();
+            root.show_queue(show, cx);
+        });
+    }
+
+    fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        root.update(cx, |root, cx| {
+            let expanded = !root.is_expanded();
+            root.set_expanded(expanded, cx);
+        });
+    }
+
+    fn toggle_like(&mut self, cx: &mut Context<Self>) {
+        let state = self.core.player.state();
         let video_id = state.video_id();
         if video_id.is_empty() {
-            self.like.set_data(None, None);
-        } else {
-            self.like.set_data(
-                Some(VideoId(video_id)),
-                Some(LikeStatus::parse(&state.like_status())),
-            );
+            return;
         }
+        let current = LikeStatus::parse(&state.like_status());
+        let next = if current == LikeStatus::Like { LikeStatus::Indifferent } else { LikeStatus::Like };
+        let known = self.core.player.current_track();
+        self.core.player.rate(VideoId(video_id), next, known);
+        cx.notify();
     }
 
-    /// Play button, spinner and seek bar sensitivity from status plus duration.
-    fn refresh_controls(&self) {
-        let state = self.state();
+    fn open_artist(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.core.player.current_track() else { return };
+        let artist = track.artists.first().cloned();
+        let root = self.root.clone();
+        root.update(cx, |root, cx| {
+            root.open_artist(artist.as_ref().and_then(|a| a.id.clone()), artist.as_ref().map(|a| a.name.clone()).unwrap_or(track.artist.clone()), cx);
+        });
+    }
+
+    fn render_desktop(&mut self, theme: &theme::AppTheme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let state = self.core.player.state();
+        let track = self.core.player.current_track();
+        let title = state.title();
+        let artist = state.artist();
+        let video_id = state.video_id();
+        let thumb = state.thumbnail_url();
         let status = state.status();
         let duration = state.duration();
-        let has_queue = state.queue_length() > 0;
-        // A live stream never reports a length. That is not still loading.
         let live = state.live();
-
-        let (child, icon, sensitive, scale_sensitive) = match status {
-            PlaybackStatus::Loading => ("spinner", "media-playback-start-symbolic", false, false),
-            PlaybackStatus::Playing if live => ("icon", "media-playback-pause-symbolic", true, false),
-            PlaybackStatus::Playing if duration <= 0.0 => {
-                ("spinner", "media-playback-pause-symbolic", false, false)
-            }
-            PlaybackStatus::Playing => ("icon", "media-playback-pause-symbolic", true, true),
-            PlaybackStatus::Paused => (
-                "icon",
-                "media-playback-start-symbolic",
-                true,
-                duration > 0.0 && !live,
-            ),
-            PlaybackStatus::Stopped => ("icon", "media-playback-start-symbolic", has_queue, false),
-        };
-        if self.play_icon.icon_name().as_deref() != Some(icon) {
-            tracing::debug!(icon, ?status, "play button icon");
-        }
-        self.play_icon.set_icon_name(Some(icon));
-        self.play_stack.set_visible_child_name(child);
-        self.play_btn.set_sensitive(sensitive);
-        self.play_btn
-            .set_tooltip_text(Some(&if status == PlaybackStatus::Playing {
-                tr!("Pause")
-            } else {
-                tr!("Play")
-            }));
-        self.scale.set_sensitive(scale_sensitive);
-        if status == PlaybackStatus::Loading {
-            self.scale.set_value(0.0);
-            self.timings.set_label("0:00 / 0:00");
-        }
-        self.refresh_position();
-    }
-
-    fn refresh_position(&self) {
-        if self
-            .last_seek
-            .get()
-            .is_some_and(|t| t.elapsed() < SEEK_GUARD)
-            || self.scroll_seek.borrow().is_some()
-        {
-            return;
-        }
-        let state = self.state();
-        let position = state.position();
-        let duration = state.duration();
-        if state.live() {
-            self.scale.set_range(0.0, 1.0);
-            self.scale.set_value(0.0);
-            // Translators: shown in place of the time while a live stream plays.
-            self.timings.set_label(&tr!("LIVE"));
-            return;
-        }
-        self.scale.set_range(0.0, duration.max(1.0));
-        self.scale.set_value(position.min(duration.max(1.0)));
-        self.timings.set_label(&format!(
-            "{} / {}",
-            format_time(position),
-            format_time(duration)
-        ));
-    }
-
-    fn refresh_volume(&self) {
-        let state = self.state();
+        let position = if self.seeking { self.seeking_position } else { state.position() };
+        let like = LikeStatus::parse(&state.like_status());
         let volume = state.volume();
         let muted = state.muted();
-        self.updating_volume.set(true);
-        self.volume_scale
-            .set_value(if muted { 0.0 } else { volume });
-        self.updating_volume.set(false);
-        let icon = if muted || volume <= 0.0 {
-            "audio-volume-muted-symbolic"
-        } else if volume < 0.33 {
-            "audio-volume-low-symbolic"
-        } else if volume < 0.66 {
-            "audio-volume-medium-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
-        };
-        self.volume_btn.set_icon_name(icon);
-    }
+        let playing = status == PlaybackStatus::Playing;
+        let loading = status == PlaybackStatus::Loading;
+        let cover_url = track.as_ref().and_then(|t| t.thumb.clone()).unwrap_or_else(|| thumb.clone());
+        let cover_video = track.as_ref().map(|t| t.video_id.0.clone()).unwrap_or_else(|| video_id.clone());
+        let narrow = window.viewport_size().width < px(820.0);
+        let queue_open = self.root.read(cx).is_queue_open();
+        let expanded = self.root.read(cx).is_expanded();
 
-    // -- widgets to player ------------------------------------------------
-
-    fn connect_controls(self: &Rc<Self>, cover_btn: &gtk::Button) {
-        let player = self.player.clone();
-        self.prev_btn.connect_clicked(move |_| player.previous());
-        let player = self.player.clone();
-        self.next_btn.connect_clicked(move |_| player.next());
-        let player = self.player.clone();
-        self.play_btn.connect_clicked(move |_| {
-            tracing::debug!(status = ?player.state().status(), "play button pressed");
-            player.toggle_play();
-        });
-
-        let weak = Rc::downgrade(self);
-        self.scale.connect_change_value(move |_, _, value| {
-            if let Some(bar) = weak.upgrade() {
-                bar.seek(value);
-            }
-            glib::Propagation::Proceed
-        });
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let weak = Rc::downgrade(self);
-        scroll.connect_scroll(move |_, _, dy| match weak.upgrade() {
-            Some(bar) => bar.scroll_seek(dy),
-            None => glib::Propagation::Proceed,
-        });
-        self.scale.add_controller(scroll);
-
-        let player = self.player.clone();
-        self.volume_btn
-            .connect_clicked(move |_| player.set_mute(!player.state().muted()));
-        let weak = Rc::downgrade(self);
-        self.volume_scale.connect_value_changed(move |scale| {
-            if let Some(bar) = weak.upgrade() {
-                if !bar.updating_volume.get() {
-                    bar.player.set_volume(scale.value());
-                }
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.queue_btn.connect_clicked(move |_| {
-            if let Some(bar) = weak.upgrade() {
-                bar.queue_click();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.expand_btn.connect_clicked(move |_| {
-            if let Some(bar) = weak.upgrade() {
-                bar.expand();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        cover_btn.connect_clicked(move |_| {
-            let Some(bar) = weak.upgrade() else { return };
-            let album = bar.player.current_track().and_then(|t| t.album);
-            (bar.callbacks.on_album_click)(
-                album.as_ref().and_then(|a| a.id.clone()),
-                album.map(|a| a.name).unwrap_or_default(),
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_1()
+            .min_w_0()
+            .child(cover_art(&self.core.cover, &cover_url, &cover_video, 44.0, 6.0, theme.card_bg, theme.dim_fg))
+            .child(
+                div()
+                    .v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg).truncate().child(title))
+                    .child(
+                        div()
+                            .id("player-artist")
+                            .text_size(px(12.0))
+                            .text_color(theme.dim_fg)
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.accent_text))
+                            .child(artist)
+                            .on_click(cx.listener(|this, _, _window, cx| this.open_artist(cx))),
+                    ),
+            )
+            .child(
+                Button::new("player-like")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(like_icon(like), 17.0, like_color(like, theme)))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_like(cx))),
             );
-        });
+
+        let play_button = if loading {
+            div()
+                .size(px(34.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(spinner(theme))
+                .into_any_element()
+        } else {
+            Button::new("player-play")
+                .primary()
+                .rounded_full()
+                .ghost()
+                .icon(icon(transport_icon(playing), 20.0, theme.fg))
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.core.player.toggle_play();
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Button::new("player-prev")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(IconName::SkipBack, 18.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.core.player.previous();
+                        cx.notify();
+                    })),
+            )
+            .child(play_button)
+            .child(
+                Button::new("player-next")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(IconName::SkipForward, 18.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.core.player.next();
+                        cx.notify();
+                    })),
+            );
+
+        let time_left = if live { tr!("LIVE") } else { format_time(position) };
+        let time_right = if live { String::new() } else { format_time(duration) };
+        let progress = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(div().w(px(38.0)).text_size(px(11.0)).text_color(theme.dim_fg).text_right().child(time_left))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Slider::new(&self.seek)
+                        .horizontal()
+                        .disabled(live || duration <= 0.0)
+                        .w_full(),
+                ),
+            )
+            .child(div().w(px(38.0)).text_size(px(11.0)).text_color(theme.dim_fg).child(time_right));
+
+        let center = div().v_flex().items_center().gap_0p5().w(px(if narrow { 280.0 } else { 420.0 })).max_w_full().child(controls).child(progress);
+
+        let volume_icon = if muted || volume <= 0.001 {
+            IconName::VolumeX
+        } else if volume < 0.5 {
+            IconName::Volume1
+        } else {
+            IconName::Volume2
+        };
+        let mut right = div().flex().items_center().justify_end().gap_1().flex_1();
+        if !narrow {
+            right = right
+                .child(
+                    Button::new("player-mute")
+                        .ghost()
+                        .rounded_full()
+                        .icon(icon(volume_icon, 17.0, theme.fg))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            let muted = this.core.player.state().muted();
+                            this.core.player.set_mute(!muted);
+                            cx.notify();
+                        })),
+                )
+                .child(div().w(px(84.0)).child(Slider::new(&self.volume).horizontal().w_full()));
+        }
+        right = right
+            .child(
+                Button::new("player-queue")
+                    .ghost()
+                    .rounded_full()
+                    .selected(queue_open)
+                    .icon(icon(IconName::ListMusic, 18.0, if queue_open { theme.accent_text } else { theme.fg }))
+                    .tooltip(tr!("Queue"))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_queue(cx))),
+            )
+            .child(
+                Button::new("player-expand")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(if expanded { IconName::ChevronDown } else { IconName::ChevronUp }, 18.0, theme.fg))
+                    .tooltip(if expanded { tr!("Close Player") } else { tr!("Open Player") })
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_expanded(cx))),
+            );
+
+        let _ = window;
+        div()
+            .h(px(PLAYER_BAR_HEIGHT))
+            .w_full()
+            .flex_none()
+            .border_t_1()
+            .border_color(theme.border)
+            .when(theme.blur_active, |el| el.bg(theme.sidebar_bg.opacity(0.5)))
+            .when(!theme.blur_active, |el| el.bg(theme.header_bg))
+            .px(px(14.0))
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(left)
+            .child(center)
+            .child(right)
     }
 
-    /// Bar gestures: a tap expands or collapses at every width. A drag up expands: on
-    /// phones past a threshold, on desktop with the player view following the pointer.
-    /// Horizontal swipe skips on phones.
-    fn connect_gestures(self: &Rc<Self>) {
-        let drag = gtk::GestureDrag::builder()
-            .propagation_phase(gtk::PropagationPhase::Bubble)
-            .build();
-        let weak = Rc::downgrade(self);
-        drag.connect_drag_update(move |gesture, _, dy| {
-            let Some(bar) = weak.upgrade() else { return };
-            if bar.sheet_bar.get() || !bar.compact.get() {
-                return;
-            }
-            if dy < -15.0 {
-                bar.expand();
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-            }
-        });
-        self.content_box.add_controller(drag);
+    fn render_compact(&mut self, theme: &theme::AppTheme, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let state = self.core.player.state();
+        let track = self.core.player.current_track();
+        let title = state.title();
+        let artist = state.artist();
+        let video_id = state.video_id();
+        let thumb = state.thumbnail_url();
+        let status = state.status();
+        let duration = state.duration();
+        let live = state.live();
+        let position = if self.seeking { self.seeking_position } else { state.position() };
+        let like = LikeStatus::parse(&state.like_status());
+        let playing = status == PlaybackStatus::Playing;
+        let cover_url = track.as_ref().and_then(|t| t.thumb.clone()).unwrap_or_else(|| thumb.clone());
+        let cover_video = track.as_ref().map(|t| t.video_id.0.clone()).unwrap_or_else(|| video_id.clone());
 
-        // Desktop: the player view rises with the pointer and settles when it lets go.
-        let (weak, weak_report) = (Rc::downgrade(self), Rc::downgrade(self));
-        watch_drag(
-            &self.content_box,
-            move |dy| weak.upgrade().is_some_and(|bar| !bar.compact.get() && !bar.sheet_bar.get() && dy < 0.0),
-            move |drag| {
-                let handler = weak_report.upgrade().and_then(|bar| bar.late.on_drag.borrow().clone());
-                if let Some(f) = handler {
-                    f(drag);
-                }
-            },
-        );
-
-        let tap = gtk::GestureClick::builder()
-            .propagation_phase(gtk::PropagationPhase::Bubble)
-            .build();
-        let weak = Rc::downgrade(self);
-        tap.connect_released(move |_, _, x, y| {
-            let Some(bar) = weak.upgrade() else { return };
-            if !bar.sheet_bar.get() && !bar.on_control(x, y) {
-                bar.expand();
-            }
-        });
-        self.content_box.add_controller(tap);
-
-        let swipe = gtk::GestureSwipe::builder()
-            .propagation_phase(gtk::PropagationPhase::Bubble)
-            .build();
-        let weak = Rc::downgrade(self);
-        swipe.connect_swipe(move |gesture, vx, vy| {
-            let Some(bar) = weak.upgrade() else { return };
-            if !bar.compact.get() || bar.skip_cooldown.get() {
-                return;
-            }
-            if vy.abs() > 100.0 || vy.abs() > vx.abs() * 0.5 || vx.abs() <= 350.0 {
-                return;
-            }
-            bar.skip_cooldown.set(true);
-            if vx < 0.0 {
-                bar.player.next()
-            } else {
-                bar.player.previous()
-            }
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            let weak = Rc::downgrade(&bar);
-            glib::timeout_add_local_once(SWIPE_COOLDOWN, move || {
-                if let Some(bar) = weak.upgrade() {
-                    bar.skip_cooldown.set(false);
-                }
-            });
-        });
-        self.content_box.add_controller(swipe);
-    }
-
-    /// A tap on a button or slider belongs to that control, and one that
-    /// lands while the overflow popover is up only closes the popover.
-    fn on_control(&self, x: f64, y: f64) -> bool {
-        if self.overflow_btn.popover().is_some_and(|p| p.is_visible()) {
-            return true;
+        let mut bar = div()
+            .w_full()
+            .flex_none()
+            .v_flex()
+            .border_t_1()
+            .border_color(theme.border)
+            .when(theme.blur_active, |el| el.bg(theme.sidebar_bg.opacity(0.5)))
+            .when(!theme.blur_active, |el| el.bg(theme.header_bg));
+        if !live && duration > 0.0 {
+            bar = bar.child(div().w_full().px(px(4.0)).child(Slider::new(&self.seek).horizontal().w_full()));
         }
-        let mut widget = self.content_box.pick(x, y, gtk::PickFlags::DEFAULT);
-        while let Some(w) = widget.filter(|w| w != self.content_box.upcast_ref::<gtk::Widget>()) {
-            if w.is::<gtk::Button>() || w.is::<gtk::MenuButton>() || w.is::<gtk::Range>() {
-                return true;
-            }
-            widget = w.parent();
-        }
-        false
-    }
-
-    fn seek(&self, seconds: f64) {
-        if self.state().duration() <= 0.0 || self.state().live() {
-            return;
-        }
-        self.last_seek.set(Some(Instant::now()));
-        self.player.seek(seconds);
-        self.timings.set_label(&format!(
-            "{} / {}",
-            format_time(seconds),
-            format_time(self.state().duration())
-        ));
-    }
-
-    /// Mouse wheel over the seek bar nudges by two seconds, applied once the wheel settles.
-    fn scroll_seek(self: &Rc<Self>, dy: f64) -> glib::Propagation {
-        let duration = self.state().duration();
-        if duration <= 0.0 {
-            return glib::Propagation::Proceed;
-        }
-        let target = (self.scale.value() - dy * SCROLL_SEEK_STEP).clamp(0.0, duration);
-        self.scale.set_value(target);
-        if let Some(id) = self.scroll_seek.borrow_mut().take() {
-            id.remove();
-        }
-        let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(Duration::from_millis(100), move || {
-            if let Some(bar) = weak.upgrade() {
-                bar.scroll_seek.borrow_mut().take();
-                bar.seek(target);
-            }
-        });
-        self.scroll_seek.replace(Some(id));
-        glib::Propagation::Stop
-    }
-
-    // -- responsive overflow ----------------------------------------------
-
-    /// Canonical order of the controls that fold into the overflow popover.
-    fn responsive_order(&self) -> Vec<gtk::Widget> {
-        vec![
-            self.volume_container.clone().upcast(),
-            self.like.widget().clone().upcast(),
-            self.queue_btn.clone().upcast(),
-        ]
-    }
-
-    /// Fold like, then queue, then volume into the popover as the bar narrows.
-    fn responsive_tick(&self) {
-        if self.compact.get() {
-            return;
-        }
-        let width = self.root.width();
-        if width <= 1 || width == self.last_responsive_width.get() {
-            return;
-        }
-        self.last_responsive_width.set(width);
-
-        let candidates: [(gtk::Widget, bool); 3] = [
-            (self.like.widget().clone().upcast(), width >= 720),
-            (self.queue_btn.clone().upcast(), width >= 640),
-            (self.volume_container.clone().upcast(), width >= 560),
-        ];
-        let mut overflow: Vec<gtk::Widget> = candidates
-            .iter()
-            .filter(|(_, inline)| !inline)
-            .map(|(w, _)| w.clone())
-            .collect();
-        // Folding one control saves nothing: the 3-dot button takes its place.
-        if overflow.len() < 2 {
-            overflow.clear();
-        }
-        for (control, _) in &candidates {
-            self.set_control_location(control, !overflow.contains(control));
-        }
-        self.overflow_btn.set_visible(!overflow.is_empty());
-    }
-
-    fn inline_anchor_for(&self, control: &gtk::Widget) -> gtk::Widget {
-        let order = self.responsive_order();
-        let idx = order.iter().position(|w| w == control).unwrap_or(0);
-        for prev in order[..idx].iter().rev() {
-            if prev.parent().as_ref() == Some(self.controls_box.upcast_ref()) {
-                return prev.clone();
-            }
-        }
-        self.next_btn.clone().upcast()
-    }
-
-    fn set_control_location(&self, control: &gtk::Widget, inline: bool) {
-        let parent = control.parent();
-        if inline && parent.as_ref() == Some(self.overflow_box.upcast_ref()) {
-            self.overflow_box.remove(control);
-            self.controls_box
-                .insert_child_after(control, Some(&self.inline_anchor_for(control)));
-        } else if !inline && parent.as_ref() == Some(self.controls_box.upcast_ref()) {
-            self.controls_box.remove(control);
-            self.overflow_box.append(control);
-        }
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(10.0))
+            .pb(px(8.0))
+            .pt(px(2.0))
+            .child(cover_art(&self.core.cover, &cover_url, &cover_video, 42.0, 6.0, theme.card_bg, theme.dim_fg))
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg).truncate().child(title))
+                    .child(div().text_size(px(12.0)).text_color(theme.dim_fg).truncate().child(artist)),
+            )
+            .child(
+                Button::new("compact-like")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(like_icon(like), 17.0, like_color(like, theme)))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_like(cx))),
+            )
+            .child(
+                Button::new("compact-play")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(transport_icon(playing), 21.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.core.player.toggle_play();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("compact-next")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(IconName::SkipForward, 19.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.core.player.next();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("compact-queue")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(IconName::ListMusic, 18.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_queue(cx))),
+            )
+            .child(
+                Button::new("compact-expand")
+                    .ghost()
+                    .rounded_full()
+                    .icon(icon(IconName::ChevronUp, 18.0, theme.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_expanded(cx))),
+            );
+        bar.child(row)
     }
 }
 
-fn flat_button(icon: &str, tooltip: &str) -> gtk::Button {
-    gtk::Button::builder()
-        .icon_name(icon)
-        .css_classes(["flat"])
-        .valign(gtk::Align::Center)
-        .tooltip_text(tooltip)
-        .build()
+impl Render for PlayerBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme::theme(cx);
+        let compact = window.viewport_size().width < px(500.0);
+        if compact {
+            self.render_compact(&theme, window, cx)
+        } else {
+            self.render_desktop(&theme, window, cx)
+        }
+    }
 }

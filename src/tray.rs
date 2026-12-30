@@ -4,7 +4,7 @@
 //! have their shell's media controls and get nothing here.
 
 #[cfg(not(windows))]
-pub fn start(_ctx: &std::rc::Rc<crate::App>) {}
+pub fn start(_core: &crate::core::CoreRef, _async_cx: gpui::AsyncApp) {}
 
 #[cfg(not(windows))]
 pub fn stop() {}
@@ -15,10 +15,8 @@ pub use win::{start, stop};
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
-    use std::rc::{Rc, Weak};
+    use std::rc::Rc;
 
-    use gtk::prelude::*;
-    use gtk::{gio, glib};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
@@ -29,8 +27,9 @@ mod win {
     };
     use windows::core::{PCWSTR, w};
 
-    use crate::App;
+    use crate::core::{Core, CoreRef};
     use crate::model::PlaybackStatus;
+    use crate::state::PlayerEvent;
 
     /// The message the icon's clicks arrive as.
     const WM_TRAY: u32 = WM_APP + 1;
@@ -44,25 +43,26 @@ mod win {
 
     struct Tray {
         hwnd: HWND,
-        ctx: Weak<App>,
+        core: Rc<Core>,
+        async_cx: gpui::AsyncApp,
         /// Explorer broadcasts this after it restarts, and every icon must be added again.
         taskbar_created: u32,
     }
 
     thread_local! {
         /// The window procedure is a plain function, so it reaches the icon through here.
-        /// GDK dispatches every message on the GTK thread, which is this one.
+        /// GPUI dispatches every message on the UI thread, which is this one.
         static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     }
 
-    pub fn start(ctx: &Rc<App>) {
+    pub fn start(core: &CoreRef, async_cx: gpui::AsyncApp) {
         match create_window() {
             Ok(hwnd) => {
                 // SAFETY: a static NUL-terminated name.
                 let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-                TRAY.with(|t| t.replace(Some(Tray { hwnd, ctx: Rc::downgrade(ctx), taskbar_created })));
+                TRAY.with(|t| t.replace(Some(Tray { hwnd, core: core.clone(), async_cx, taskbar_created })));
                 add_icon(hwnd);
-                watch_track(ctx);
+                watch_track(core);
             }
             Err(err) => tracing::warn!(%err, "tray icon unavailable"),
         }
@@ -108,10 +108,14 @@ mod win {
     }
 
     /// The tooltip names the playing track.
-    fn watch_track(ctx: &Rc<App>) {
-        let update = {
-            let player = ctx.player.clone();
-            move || {
+    fn watch_track(core: &CoreRef) {
+        let events = core.player.state().subscribe();
+        let player = core.player.clone();
+        crate::tasks::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if !matches!(event, PlayerEvent::Track) {
+                    continue;
+                }
                 let state = player.state();
                 let (title, artist) = (state.title(), state.artist());
                 let tip = match (title.is_empty(), artist.is_empty()) {
@@ -119,18 +123,14 @@ mod win {
                     (false, true) => title,
                     (false, false) => format!("{title} - {artist}"),
                 };
-                let Some(hwnd) = TRAY.with(|t| t.borrow().as_ref().map(|t| t.hwnd)) else { return };
+                let Some(hwnd) = TRAY.with(|t| t.borrow().as_ref().map(|t| t.hwnd)) else { continue };
                 let mut data = icon_data(hwnd);
                 data.uFlags = NIF_TIP;
                 set_tip(&mut data, &tip);
                 // SAFETY: the data names our own window and outlives the call.
                 let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
             }
-        };
-        for name in ["title", "artist"] {
-            let update = update.clone();
-            ctx.player.state().connect_notify_local(Some(name), move |_, _| update());
-        }
+        });
     }
 
     /// Copy `text` into the fixed tooltip buffer, cut to fit with its NUL.
@@ -144,11 +144,11 @@ mod win {
         if msg == WM_TRAY {
             match lparam.0 as u32 {
                 WM_LBUTTONUP => {
-                    glib::idle_add_local_once(show_window);
+                    crate::tasks::spawn_idle(show_window);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     // Not from inside the icon's own message: the menu runs a modal loop.
-                    glib::idle_add_local_once(move || show_menu(hwnd));
+                    crate::tasks::spawn_idle(move || show_menu(hwnd));
                 }
                 _ => {}
             }
@@ -162,23 +162,16 @@ mod win {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn ctx() -> Option<Rc<App>> {
-        TRAY.with(|t| t.borrow().as_ref().and_then(|t| t.ctx.upgrade()))
-    }
-
     fn show_window() {
-        let Some(ctx) = ctx() else { return };
-        if let Some(window) = ctx.window.borrow().clone() {
-            window.window().set_visible(true);
-            window.present();
-        }
+        let Some(async_cx) = TRAY.with(|t| t.borrow().as_ref().map(|t| t.async_cx.clone())) else { return };
+        async_cx.update(|cx| cx.activate(true));
     }
 
     fn show_menu(hwnd: HWND) {
-        let Some(ctx) = ctx() else { return };
-        let playing = ctx.player.state().status() == PlaybackStatus::Playing;
-        let has_track = ctx.player.current_track().is_some();
-        let bounds = ctx.player.bounds();
+        let Some((core, async_cx)) = TRAY.with(|t| t.borrow().as_ref().map(|t| (t.core.clone(), t.async_cx.clone()))) else { return };
+        let playing = core.player.state().status() == PlaybackStatus::Playing;
+        let has_track = core.player.current_track().is_some();
+        let bounds = core.player.bounds();
         // SAFETY: a menu we create, show and destroy here; the window is ours.
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -204,15 +197,13 @@ mod win {
             chosen
         };
         match chosen {
-            MENU_PLAY_PAUSE => ctx.player.toggle_play(),
-            MENU_PREVIOUS => ctx.player.previous(),
-            MENU_NEXT => ctx.player.next(),
+            MENU_PLAY_PAUSE => core.player.toggle_play(),
+            MENU_PREVIOUS => core.player.previous(),
+            MENU_NEXT => core.player.next(),
             MENU_SHOW => show_window(),
             MENU_QUIT => {
-                ctx.player.stop();
-                if let Some(app) = gio::Application::default() {
-                    app.quit();
-                }
+                core.player.stop();
+                async_cx.update(|cx| cx.quit());
             }
             _ => {}
         }

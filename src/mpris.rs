@@ -1,10 +1,12 @@
+#![cfg(target_os = "linux")]
 //! System media controls over MPRIS. Port of player/mpris.py, which handed
 //! mprisify an adapter onto the player.
 //!
 //! The split follows the rest of the app: the D-Bus server runs on the tokio
 //! runtime, so its implementation must be Send and never touches the player.
-//! It answers from a snapshot the GTK thread writes, and posts commands back
-//! over a channel the GTK thread drains, the same shape the audio thread uses.
+//! It answers from a snapshot the GPUI main thread writes, and posts commands
+//! back over a channel the GPUI main thread drains, the same shape the audio
+//! thread uses.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -12,22 +14,20 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use gtk::prelude::*;
-use gtk::{gio, glib};
 use mpris_server::zbus::{Result as ZbusResult, fdo};
 use mpris_server::{
     LoopStatus, Metadata, PlaybackRate, PlaybackStatus as MprisStatus, PlayerInterface, Property,
     RootInterface, Server, Signal, Time, TrackId, Volume,
 };
 
-use crate::App;
+use crate::core::CoreRef;
 use crate::model::{HttpAuth, PlaybackStatus, RepeatMode};
 use crate::net::NetHandle;
 use crate::paths::Paths;
 use crate::queue::PREVIOUS_RESTART_THRESHOLD;
 use crate::player::Player;
-use crate::state::PlayerState;
-use crate::ui::cover::fetch_cover_bytes;
+use crate::state::PlayerEvent;
+use crate::ui::cover::{fetch_cover_bytes, track_cover_address};
 
 /// Owns `org.mpris.MediaPlayer2.Mixtapes`, the name the Python app took.
 const BUS_SUFFIX: &str = "Mixtapes";
@@ -349,7 +349,7 @@ impl PlayerInterface for Imp {
     }
 }
 
-/// The GTK-thread half: mirrors `PlayerState` into the snapshot and applies
+/// The GPUI-thread half: mirrors `PlayerState` into the snapshot and applies
 /// what the shell sends back.
 pub struct Mpris {
     shared: Arc<Mutex<Snapshot>>,
@@ -372,7 +372,7 @@ pub struct Mpris {
 
 impl Mpris {
     /// Publish the player on D-Bus. Failure is logged and the app carries on.
-    pub fn start(ctx: &Rc<App>) -> Rc<Self> {
+    pub fn start(core: &CoreRef, async_cx: gpui::AsyncApp) -> Rc<Self> {
         let (tx, rx) = async_channel::unbounded::<Command>();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let this = Rc::new(Self {
@@ -380,9 +380,9 @@ impl Mpris {
             server: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
             flush_queued: Cell::new(false),
-            net: ctx.net.clone(),
-            paths: ctx.paths.clone(),
-            player: ctx.player.clone(),
+            net: core.net.clone(),
+            paths: core.paths.clone(),
+            player: core.player.clone(),
             art_key: RefCell::new(None),
             art_queued: Cell::new(false),
             art_task: RefCell::new(None),
@@ -394,21 +394,8 @@ impl Mpris {
         // Published on the first play, as the Python app did, and withdrawn
         // when the queue empties: an idle shell player reads "Unknown title".
         this.sync_published();
-        let weak = Rc::downgrade(&this);
-        ctx.player.state().connect_notify_local(Some("status"), move |_, _| {
-            if let Some(this) = weak.upgrade() {
-                this.sync_published();
-            }
-        });
-        let weak = Rc::downgrade(&this);
-        ctx.player.state().connect_notify_local(Some("video-id"), move |_, _| {
-            if let Some(this) = weak.upgrade() {
-                this.sync_published();
-            }
-        });
-
-        this.pump_commands(ctx, rx);
-        this.watch_state(ctx.player.state());
+        this.pump_commands(rx, async_cx);
+        this.watch_state();
         this
     }
 
@@ -432,7 +419,7 @@ impl Mpris {
         let imp = Imp { shared: self.shared.clone(), commands: self.commands.clone() };
         let handle = self.net.spawn(async move { Server::new(BUS_SUFFIX, imp).await });
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             match handle.await {
                 Ok(Ok(server)) => {
                     let Some(this) = weak.upgrade() else { return };
@@ -452,13 +439,12 @@ impl Mpris {
         });
     }
 
-    /// Apply what the shell sends. Runs on the GTK thread, so it calls the
-    /// controller directly; seeks and volume reach GStreamer through it.
-    fn pump_commands(self: &Rc<Self>, ctx: &Rc<App>, rx: async_channel::Receiver<Command>) {
-        let weak_ctx = Rc::downgrade(ctx);
+    /// Apply what the shell sends. Runs on the GPUI main thread, so it calls
+    /// the controller directly; seeks and volume reach GStreamer through it.
+    fn pump_commands(self: &Rc<Self>, rx: async_channel::Receiver<Command>, async_cx: gpui::AsyncApp) {
         let player = self.player.clone();
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             while let Ok(command) = rx.recv().await {
                 tracing::debug!(?command, "mpris command");
                 match command {
@@ -486,16 +472,11 @@ impl Mpris {
                     Command::SetShuffle(shuffle) => player.set_shuffle(shuffle),
                     Command::SetLoop(mode) => player.set_repeat(mode),
                     Command::Raise => {
-                        if let Some(window) = weak_ctx.upgrade().and_then(|c| c.window.borrow().clone()) {
-                            window.window().set_visible(true);
-                            window.present();
-                        }
+                        async_cx.update(|cx| cx.activate(true));
                     }
                     Command::Quit => {
                         player.stop();
-                        if let Some(app) = gio::Application::default() {
-                            app.quit();
-                        }
+                        async_cx.update(|cx| cx.quit());
                     }
                 }
                 if let Some(this) = weak.upgrade() {
@@ -507,62 +488,58 @@ impl Mpris {
     }
 
     /// Every property the shell cares about, mirrored as the state changes.
-    fn watch_state(self: &Rc<Self>, state: &PlayerState) {
-        let connect = |name: &str, f: fn(&Rc<Mpris>)| {
-            let weak = Rc::downgrade(self);
-            state.connect_notify_local(Some(name), move |_, _| {
-                if let Some(this) = weak.upgrade() {
-                    f(&this);
-                }
-            });
-        };
-        connect("status", |this| {
-            this.refresh_status();
-            this.queue(Property::PlaybackStatus(this.shared.lock().unwrap().playback_status()));
-        });
-        for name in ["title", "artist", "thumbnail-url", "video-id"] {
-            connect(name, |this| this.refresh_metadata());
-        }
-        connect("duration", |this| {
-            this.refresh_metadata();
-            this.queue(Property::CanSeek(this.shared.lock().unwrap().duration > 0.0));
-        });
-        connect("position", |this| this.refresh_position());
-        connect("volume", |this| {
-            let volume = this.player.state().volume();
-            this.shared.lock().unwrap().volume = volume;
-            this.queue(Property::Volume(volume));
-        });
-        connect("shuffle", |this| {
-            let shuffle = this.player.state().shuffle();
-            this.shared.lock().unwrap().shuffle = shuffle;
-            this.queue(Property::Shuffle(shuffle));
-        });
-        connect("repeat", |this| {
-            let repeat = this.player.state().repeat();
-            this.shared.lock().unwrap().repeat = repeat;
-            this.queue(Property::LoopStatus(match repeat {
-                RepeatMode::Track => LoopStatus::Track,
-                RepeatMode::All => LoopStatus::Playlist,
-                RepeatMode::Off => LoopStatus::None,
-            }));
-        });
-        for name in ["current-index", "queue-length"] {
-            connect(name, |this| this.refresh_queue_bounds());
-        }
-
-        // A seek moves the position in a way clients cannot predict.
+    fn watch_state(self: &Rc<Self>) {
+        let events = self.player.state().subscribe();
         let weak = Rc::downgrade(self);
-        state.connect_seeked(move |position| {
-            let Some(this) = weak.upgrade() else { return };
-            this.refresh_position();
-            let Some(server) = this.server.borrow().clone() else { return };
-            this.net.spawn(async move {
-                let signal = Signal::Seeked { position: Time::from_micros((position * 1e6) as i64) };
-                if let Err(err) = server.emit(signal).await {
-                    tracing::warn!(%err, "mpris seeked signal failed");
+        crate::tasks::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                let Some(this) = weak.upgrade() else { break };
+                match event {
+                    PlayerEvent::Status => {
+                        this.sync_published();
+                        this.refresh_status();
+                        let status = this.shared.lock().unwrap().playback_status();
+                        this.queue(Property::PlaybackStatus(status));
+                    }
+                    PlayerEvent::Track => {
+                        this.sync_published();
+                        this.refresh_metadata();
+                    }
+                    PlayerEvent::Position => {
+                        // Position and duration share one event; only a duration
+                        // change needs metadata and CanSeek refreshed.
+                        let duration = this.player.state().duration();
+                        let duration_changed = {
+                            let snapshot = this.shared.lock().unwrap();
+                            (snapshot.duration - duration).abs() > f64::EPSILON
+                        };
+                        if duration_changed {
+                            this.refresh_metadata();
+                            let duration = this.shared.lock().unwrap().duration;
+                            this.queue(Property::CanSeek(duration > 0.0));
+                        }
+                        this.refresh_position();
+                    }
+                    PlayerEvent::Volume => this.refresh_volume(),
+                    PlayerEvent::Modes => this.refresh_modes(),
+                    PlayerEvent::Queue => this.refresh_queue_bounds(),
+                    PlayerEvent::Seeked(position) => {
+                        this.refresh_position();
+                        this.flush();
+                        let server = this.server.borrow().clone();
+                        if let Some(server) = server {
+                            let net = this.net.clone();
+                            net.spawn(async move {
+                                let signal = Signal::Seeked { position: Time::from_micros((position * 1e6) as i64) };
+                                if let Err(err) = server.emit(signal).await {
+                                    tracing::warn!(%err, "mpris seeked signal failed");
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
                 }
-            });
+            }
         });
     }
 
@@ -576,6 +553,28 @@ impl Mpris {
         snapshot.volume = state.volume();
         snapshot.shuffle = state.shuffle();
         snapshot.repeat = state.repeat();
+    }
+
+    fn refresh_volume(self: &Rc<Self>) {
+        let volume = self.player.state().volume();
+        self.shared.lock().unwrap().volume = volume;
+        self.queue(Property::Volume(volume));
+    }
+
+    fn refresh_modes(self: &Rc<Self>) {
+        let state = self.player.state();
+        let (shuffle, repeat) = (state.shuffle(), state.repeat());
+        {
+            let mut snapshot = self.shared.lock().unwrap();
+            snapshot.shuffle = shuffle;
+            snapshot.repeat = repeat;
+        }
+        self.queue(Property::Shuffle(shuffle));
+        self.queue(Property::LoopStatus(match repeat {
+            RepeatMode::Track => LoopStatus::Track,
+            RepeatMode::All => LoopStatus::Playlist,
+            RepeatMode::Off => LoopStatus::None,
+        }));
     }
 
     fn refresh_status(&self) {
@@ -646,7 +645,7 @@ impl Mpris {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        crate::tasks::spawn_idle(move || {
             if let Some(this) = weak.upgrade() {
                 this.art_queued.set(false);
                 this.write_art();
@@ -674,9 +673,9 @@ impl Mpris {
         let dir = self.paths.cache_dir.join("mpris");
         let net = self.net.clone();
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             // A downloaded track's own cover first: offline the remote one cannot be fetched.
-            let address = crate::ui::cover::track_cover_address(&net, &video_id, &thumbnail).await;
+            let address = track_cover_address(&net, &video_id, &thumbnail).await;
             let current = |this: &Rc<Mpris>| this.art_key.borrow().as_ref() == Some(&key);
             if weak.upgrade().is_none_or(|this| !current(&this)) || address.is_empty() {
                 return;
@@ -715,7 +714,7 @@ impl Mpris {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        crate::tasks::spawn_idle(move || {
             if let Some(this) = weak.upgrade() {
                 this.flush();
             }
@@ -780,12 +779,9 @@ async fn write_art_file(http: reqwest::Client, auth: Option<HttpAuth>, dir: Path
     }
 }
 
-/// Blocking half: the pixbuf work and the file write. Older art goes first,
+/// Blocking half: the image work and the file write. Older art goes first,
 /// so the cache holds one cover rather than one per track ever played.
 fn save_square_jpeg(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use gtk::gdk_pixbuf::{InterpType, PixbufLoader};
-    use gtk::prelude::PixbufLoaderExt;
-
     std::fs::create_dir_all(dir)?;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -796,17 +792,16 @@ fn save_square_jpeg(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()>
             }
         }
     }
-    let loader = PixbufLoader::new();
-    loader.write(bytes)?;
-    loader.close()?;
-    let pixbuf = loader.pixbuf().ok_or_else(|| anyhow::anyhow!("art did not decode"))?;
+    let img = image::load_from_memory(bytes)?;
     // Video thumbnails are 16:9 and MPRIS wants a square.
-    let (width, height) = (pixbuf.width(), pixbuf.height());
+    let (width, height) = (img.width(), img.height());
     let size = width.min(height);
-    let mut pixbuf = pixbuf.new_subpixbuf((width - size) / 2, (height - size) / 2, size, size);
-    if size < MIN_ART_SIZE {
-        pixbuf = pixbuf.scale_simple(MIN_ART_SIZE, MIN_ART_SIZE, InterpType::Bilinear).ok_or_else(|| anyhow::anyhow!("art did not scale"))?;
+    let mut img = img.crop_imm((width - size) / 2, (height - size) / 2, size, size);
+    if size < MIN_ART_SIZE as u32 {
+        img = img.resize_exact(MIN_ART_SIZE as u32, MIN_ART_SIZE as u32, image::imageops::FilterType::Triangle);
     }
-    pixbuf.savev(path, "jpeg", &[("quality", "90")])?;
+    let file = std::fs::File::create(path)?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 90);
+    encoder.encode_image(&img.to_rgb8())?;
     Ok(())
 }

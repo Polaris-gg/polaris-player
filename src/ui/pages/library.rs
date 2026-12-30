@@ -1,1039 +1,1813 @@
-//! Port of ui/pages/library.py on live data: Library and Uploads tabs, a
-//! list or grid view per section from the persisted preference, Playlists
-//! (with the Downloads entry injected at index one), Albums, Artists, and
-//! the overlay loaders. Sections are `gio::ListStore`s of `MediaObject`;
-//! the list views bind to them and the grids rebuild on `items-changed`.
+//! Library and Uploads pages for GPUI.
+//!
+//! Signed in, the page reads the account's playlists, albums and artists from
+//! `library_cache.json` first and refreshes them from `net::library`. Signed
+//! out, the same sections show what lives on this device: Downloads, likes,
+//! local playlists, saved YouTube cards and local artist subscriptions.
+//!
+//! Sections share one filter and one persisted sort order. Cards carry the
+//! collection menu (queue, radio, downloads, delete/remove) and the page greys
+//! out cards that cannot be played while offline.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use adw::prelude::*;
-use gtk::{gio, glib};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tab::{Tab as ComponentTab, TabBar};
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
-use crate::model::{ItemKind, MediaItem};
-use crate::net::library;
-use crate::state::{MediaObject, sync_store};
-use crate::ui::context::{NavRequest, UiContext};
-use crate::ui::cover::CoverImage;
-use crate::model::LikeStatus;
-use crate::ui::context_menu::{self, MenuAction};
-use crate::ui::pages::attach_item_menu;
-use crate::ui::toast;
-use crate::ui::widgets::card_grid::CardGrid;
-use crate::ui::widgets::media_card::{CardOptions, MediaCard};
+use crate::core::CoreRef;
+use crate::model::{ItemKind, LikeStatus, MediaItem, Track};
+use crate::net::browse::Browse;
+use crate::net::ytmusic::AuthState;
+use crate::queue::QueueSource;
+use crate::state::PlayerEvent;
+use crate::ui::components::{
+    explicit_badge, icon, icon_button, secondary_pill, section_title, spinner, status_block, CARD_RADIUS, ROW_RADIUS,
+};
+use crate::ui::cover::cover_art;
+use crate::ui::root::AppRoot;
+use crate::ui::theme::{theme_for, AppTheme};
 
-const VIEW_MODES: [&str; 2] = ["list", "grid"];
-const DEFAULT_VIEW_MODE: &str = "grid";
 pub(crate) const DOWNLOADS_ID: &str = "DL";
-/// A library shown again within this long is fresh enough to leave alone.
-const RELOAD_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+const SORT_PREF: &str = "library_sort";
+const VIEW_PREF: &str = "library_view_mode";
+const SORT_RECENT: u32 = 0;
+const SORT_LABELS: [&str; 4] = [tr_noop!("Recent"), tr_noop!("Oldest"), tr_noop!("Name (A-Z)"), tr_noop!("Name (Z-A)")];
+const LIBRARY_LABELS: [&str; 5] = ["playlists", "albums", "artists", "upload albums", "upload artists"];
+const PINNED: [&str; 5] = ["LM", "SS", "SE", DOWNLOADS_ID, crate::local_library::LIKED_ID];
 
-struct Section {
-    root: gtk::Box,
-    list: gtk::ListBox,
-    grid: CardGrid,
-    store: gio::ListStore,
-    /// What the list and the grid show: the store searched and sorted.
-    shown: gtk::SortListModel,
-    filter: gtk::CustomFilter,
-    sorter: gtk::CustomSorter,
-    cards: Rc<RefCell<Vec<Rc<MediaCard>>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryTab {
+    Library,
+    Uploads,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Grid,
+    List,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionMode {
+    Play,
+    Next,
+    Queue,
+}
+
+type SavedLibrary = HashMap<String, Vec<MediaItem>>;
+
 pub struct LibraryPage {
-    root: gtk::Box,
-    lib_stack: gtk::Stack,
-    content_box: gtk::Box,
-    uploads_box: gtk::Box,
-    lib_actions: gtk::Box,
-    uploads_actions: gtk::Box,
-    view_toggle: gtk::Button,
-    loading: gtk::Box,
-    uploads_loading: gtk::Box,
-    empty_uploads: gtk::Label,
-    sections: Vec<Rc<Section>>,
-    upload_sections: Vec<Rc<Section>>,
-    uploads_tab: gtk::ToggleButton,
-    ctx: Rc<UiContext>,
-    is_loading: Cell<bool>,
-    /// When the last load finished, so coming back into view does not refetch
-    /// what was just fetched.
-    loaded_at: Cell<Option<std::time::Instant>>,
-    compact: Rc<Cell<bool>>,
-    /// What the search bar last typed, lowercased. Shared with every filter.
-    query: Rc<RefCell<String>>,
-    sort: Rc<Cell<u32>>,
-    on_refresh_done: RefCell<Option<Rc<dyn Fn()>>>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    tab: LibraryTab,
+    sort: u32,
+    view_mode: ViewMode,
+    query: String,
+    playlists: Vec<MediaItem>,
+    albums: Vec<MediaItem>,
+    artists: Vec<MediaItem>,
+    upload_albums: Vec<MediaItem>,
+    upload_artists: Vec<MediaItem>,
+    loading: bool,
+    error: Option<String>,
+    offline_cached: HashSet<String>,
+    last_auth: AuthState,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl LibraryPage {
-    pub fn new(ctx: Rc<UiContext>) -> Rc<Self> {
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(24).margin_top(12).margin_bottom(24).margin_start(12).margin_end(12).build();
+    pub fn new(core: CoreRef, root: Entity<AppRoot>, cx: &mut Context<Self>) -> Self {
+        let prefs = core.paths.read_prefs();
+        let sort = prefs
+            .get(SORT_PREF)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(SORT_RECENT)
+            .min(SORT_LABELS.len() as u32 - 1);
+        let view_mode = match prefs.get(VIEW_PREF).and_then(|v| v.as_str()) {
+            Some("list") => ViewMode::List,
+            _ => ViewMode::Grid,
+        };
+        let auth = core.net.client().auth_state();
+        let hub = core.hub.clone();
+        let watch_core = core.clone();
 
-        // Tab row: Library / Uploads toggles, then per-tab actions.
-        let tab_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).margin_bottom(8).build();
-        let lib_tab = gtk::ToggleButton::builder().label(tr!("Library")).active(true).build();
-        let upl_tab = gtk::ToggleButton::builder().label(tr!("Uploads")).group(&lib_tab).build();
-        tab_row.append(&lib_tab);
-        tab_row.append(&upl_tab);
-        tab_row.append(&gtk::Box::builder().hexpand(true).build());
-        let lib_actions = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
-        let view_toggle = gtk::Button::builder().css_classes(["flat", "circular"]).valign(gtk::Align::Center).build();
-        let sort_labels = SORT_LABELS.map(crate::i18n::gettext);
-        let sort_dropdown = gtk::DropDown::from_strings(&sort_labels.each_ref().map(String::as_str));
-        sort_dropdown.set_valign(gtk::Align::Center);
-        sort_dropdown.add_css_class("sort-dropdown");
-        lib_actions.append(&sort_dropdown);
-        lib_actions.append(&view_toggle);
-        tab_row.append(&lib_actions);
-        let uploads_actions = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).visible(false).build();
-        let all_songs = gtk::Button::builder().icon_name("audio-x-generic-symbolic").css_classes(["flat", "circular"]).valign(gtk::Align::Center).tooltip_text(tr!("All Uploaded Songs")).build();
-        uploads_actions.append(&all_songs);
-        let upload = gtk::Button::builder().icon_name("document-send-symbolic").css_classes(["flat", "circular"]).valign(gtk::Align::Center).tooltip_text(tr!("Upload Songs")).build();
-        uploads_actions.append(&upload);
-        tab_row.append(&uploads_actions);
-        content_box.append(&tab_row);
-
-        let lib_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::SlideLeftRight).vexpand(true).build();
-        content_box.append(&lib_stack);
-
-        let lib_content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(24).build();
-        let new_playlist = gtk::Button::builder().icon_name("list-add-symbolic").css_classes(["flat", "circular"]).valign(gtk::Align::Center).tooltip_text(tr!("New Playlist")).build();
-        // One query behind every section, library and uploads alike: the
-        // search bar filters whichever sub-tab is showing, like Python's.
-        let query: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-        let sort = Rc::new(Cell::new(ctx.paths.read_prefs().get(SORT_PREF).and_then(|v| v.as_u64()).map_or(SORT_RECENT, |v| v as u32)));
-        let playlists = Section::new(&tr!("Playlists"), Some(&new_playlist), &query, &sort);
-        let albums = Section::new(&tr!("Albums"), None, &query, &sort);
-        let artists = Section::new(&tr!("Artists"), None, &query, &sort);
-        for s in [&playlists, &albums, &artists] {
-            lib_content.append(&s.root);
-        }
-        lib_stack.add_titled(&lib_content, Some("library"), &tr!("Library"));
-
-        let uploads_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(24).vexpand(true).build();
-        let up_albums = Section::new(&tr!("Albums"), None, &query, &sort);
-        let up_artists = Section::new(&tr!("Artists"), None, &query, &sort);
-        uploads_box.append(&up_albums.root);
-        uploads_box.append(&up_artists.root);
-        let empty_uploads = gtk::Label::builder().label(tr!("No uploaded music")).css_classes(["dim-label"]).visible(false).build();
-        uploads_box.append(&empty_uploads);
-        lib_stack.add_titled(&uploads_box, Some("uploads"), &tr!("Uploads"));
-
-        let clamp = adw::Clamp::builder().maximum_size(1124).tightening_threshold(600).child(&content_box).build();
-        let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&clamp).build();
-        crate::ui::suppress_hover_while_scrolling(&scrolled);
-        let loading = overlay_loader(&tr!("Refreshing Library..."));
-        let uploads_loading = overlay_loader(&tr!("Loading uploads..."));
-        let overlay = gtk::Overlay::builder().vexpand(true).child(&scrolled).build();
-        overlay.add_overlay(&loading);
-        overlay.add_overlay(&uploads_loading);
-        root.append(&overlay);
-
-        let page = Rc::new(Self {
+        let mut page = Self {
+            core,
             root,
-            lib_stack,
-            content_box,
-            uploads_box,
-            lib_actions,
-            uploads_actions,
-            view_toggle,
-            loading,
-            uploads_loading,
-            empty_uploads,
-            sections: vec![playlists, albums, artists],
-            upload_sections: vec![up_albums, up_artists],
-            uploads_tab: upl_tab.clone(),
-            ctx,
-            is_loading: Cell::new(false),
-            loaded_at: Cell::new(None),
-            compact: Rc::new(Cell::new(false)),
-            query,
+            tab: LibraryTab::Library,
             sort,
-            on_refresh_done: RefCell::new(None),
-        });
-        for section in page.sections.iter().chain(page.upload_sections.iter()) {
-            section.grid.set_cards(&section.cards, page.compact.clone());
-        }
+            view_mode,
+            query: String::new(),
+            playlists: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            upload_albums: Vec::new(),
+            upload_artists: Vec::new(),
+            loading: false,
+            error: None,
+            offline_cached: HashSet::new(),
+            last_auth: auth,
+            _subscriptions: Vec::new(),
+        };
+        page.load_from_disk_or_local();
 
-        {
-            let stack = page.lib_stack.clone();
-            lib_tab.connect_toggled(move |b| {
-                if b.is_active() {
-                    stack.set_visible_child_name("library");
-                }
-            });
-            let stack = page.lib_stack.clone();
-            upl_tab.connect_toggled(move |b| {
-                if b.is_active() {
-                    stack.set_visible_child_name("uploads");
-                }
-            });
-            let weak = Rc::downgrade(&page);
-            page.lib_stack.connect_visible_child_name_notify(move |stack| {
-                if let Some(p) = weak.upgrade() {
-                    let uploads = stack.visible_child_name().as_deref() == Some("uploads");
-                    p.lib_actions.set_visible(!uploads);
-                    p.uploads_actions.set_visible(uploads);
-                }
-            });
-        }
-        {
-            let saved = page.sort.get();
-            sort_dropdown.set_selected(saved.min(SORT_LABELS.len() as u32 - 1));
-            let weak = Rc::downgrade(&page);
-            sort_dropdown.connect_selected_notify(move |dropdown| {
-                let Some(p) = weak.upgrade() else { return };
-                let sort = dropdown.selected();
-                p.sort.set(sort);
-                p.ctx.paths.update_prefs(|prefs| {
-                    prefs.insert(SORT_PREF.into(), serde_json::json!(sort));
-                });
-                for section in p.sections.iter().chain(p.upload_sections.iter()) {
-                    section.sorter.changed(gtk::SorterChange::Different);
-                }
-            });
-            let weak = Rc::downgrade(&page);
-            page.view_toggle.connect_clicked(move |_| {
-                if let Some(p) = weak.upgrade() {
-                    let next = if p.view_mode() == "grid" { "list" } else { "grid" };
-                    p.ctx.paths.update_prefs(|prefs| {
-                        prefs.insert("library_view_mode".into(), serde_json::Value::String(next.to_owned()));
-                    });
-                    p.apply_layout();
-                }
-            });
-            let weak = Rc::downgrade(&page);
-            new_playlist.connect_clicked(move |_| {
-                if let Some(p) = weak.upgrade() {
-                    p.ask_new_playlist();
-                }
-            });
-            let root = page.root.clone();
-            all_songs.connect_clicked(move |_| {
-                let _ = root.activate_action("win.open-uploads", None);
-            });
-            let ctx = page.ctx.clone();
-            upload.connect_clicked(move |_| ctx.nav.pick_uploads());
-        }
-        {
-            // Coming back from a playlist shows the library again. Reload then,
-            // so a rename, a new cover or a deletion is there without reaching
-            // for the refresh button. A page edit asks for a reload too, but
-            // that runs while YouTube is still serving the old card.
-            let weak = Rc::downgrade(&page);
-            page.root.connect_map(move |_| {
-                let Some(p) = weak.upgrade() else { return };
-                let recent = p.loaded_at.get().is_some_and(|at| at.elapsed() < RELOAD_GAP);
-                if !recent {
-                    p.load_library(true);
-                }
-            });
-        }
-        for section in page.sections.iter().chain(page.upload_sections.iter()) {
-            page.bind_section(section);
-        }
-        page.sync_view_toggle();
-
-        // Load once signed in, clear when signed out.
-        {
-            let weak = Rc::downgrade(&page);
-            let state = page.ctx.player.state();
-            state.connect_notify_local(Some("authenticated"), move |state, _| {
-                if let Some(p) = weak.upgrade() {
-                    // Unverified is what a saved session reads as while the network is
-                    // down. Only a real sign-out empties the page, or offline it would
-                    // wipe the library that was just filled from disk.
-                    let signed_out = matches!(p.ctx.net.client().auth_state(), crate::net::ytmusic::AuthState::Anonymous | crate::net::ytmusic::AuthState::Invalid(_));
-                    if state.authenticated() {
-                        p.load_library(false);
-                    } else if signed_out {
-                        p.clear();
-                    }
-                }
-            });
-            if state.authenticated() {
-                let weak = Rc::downgrade(&page);
-                glib::idle_add_local_once(move || {
-                    if let Some(p) = weak.upgrade() {
-                        p.load_library(false);
-                    }
-                });
+        let sub = cx.subscribe(&hub, |this, _hub, event: &PlayerEvent, cx| {
+            if matches!(event, PlayerEvent::Auth) {
+                let state = this.core.net.client().auth_state();
+                this.on_auth_changed(state, cx);
+                cx.notify();
             }
-        }
-        // A session check that ends signed out flips nothing above, since the
-        // flag was false all along. The local library shows once it is known.
-        {
-            let weak = Rc::downgrade(&page);
-            let mut auth = page.ctx.net.client().subscribe_auth();
-            glib::spawn_future_local(async move {
-                loop {
-                    let anonymous = matches!(*auth.borrow_and_update(), crate::net::ytmusic::AuthState::Anonymous);
-                    let Some(p) = weak.upgrade() else { break };
-                    if anonymous {
-                        p.load_library(true);
-                    }
-                    drop(p);
-                    if auth.changed().await.is_err() {
-                        break;
-                    }
+        });
+        page._subscriptions.push(sub);
+
+        cx.spawn(async move |this, cx| {
+            let mut auth = watch_core.net.client().subscribe_auth();
+            loop {
+                if auth.changed().await.is_err() {
+                    break;
                 }
-            });
+                let state = auth.borrow_and_update().clone();
+                let updated = this.update(cx, |this, cx| {
+                    this.on_auth_changed(state, cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if page.signed_in() && page.core.online.is_online() {
+            page.fetch_remote(cx);
         }
+        page.apply_offline_state(cx);
         page
     }
 
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.query = text.trim().to_lowercase();
+        cx.notify();
     }
 
-    pub fn set_compact(&self, compact: bool) {
-        self.compact.set(compact);
-        if compact {
-            self.root.add_css_class("compact");
-            self.content_box.set_spacing(16);
-            self.uploads_box.set_spacing(16);
-        } else {
-            self.root.remove_css_class("compact");
-            self.content_box.set_spacing(24);
-            self.uploads_box.set_spacing(24);
-        }
-        for section in self.sections.iter().chain(self.upload_sections.iter()) {
-            for card in section.cards.borrow().iter() {
-                card.set_compact(compact);
-            }
-        }
-        self.apply_layout();
-    }
-
-    /// Header refresh button target: a silent reload with the inline spinner.
-    pub fn refresh(self: &Rc<Self>, on_done: impl Fn() + 'static) {
-        self.on_refresh_done.replace(Some(Rc::new(on_done)));
-        self.load_library(true);
-    }
-
-    /// Port of _apply_offline_state: grey out what is not cached for offline
-    /// use, in the list and the grid alike, library and uploads. Playlists and
-    /// albums with a cached copy stay live, artists never do.
-    pub fn apply_offline_state(self: &Rc<Self>) {
-        // Each section, and whether its items can be cached for offline use.
-        let sections: Vec<(Rc<Section>, bool)> = vec![
-            (self.sections[0].clone(), true),
-            (self.sections[1].clone(), true),
-            (self.sections[2].clone(), false),
-            (self.upload_sections[0].clone(), true),
-            (self.upload_sections[1].clone(), false),
-        ];
-        if self.ctx.online.is_online() {
-            // Uploading and the full uploads list need the network.
-            self.uploads_actions.set_sensitive(true);
-            for (section, _) in &sections {
-                for row in list_rows(&section.list) {
-                    set_available(row.upcast_ref(), true);
-                }
-                for card in section.cards.borrow().iter() {
-                    set_available(card.widget().upcast_ref(), true);
-                }
-            }
+    /// Reload from the on-disk cache (or the local library) and fetch again.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.signed_in() && self.loading {
             return;
         }
-        self.uploads_actions.set_sensitive(false);
-        let ids: Vec<String> = sections.iter().filter(|(_, cacheable)| *cacheable).flat_map(|(s, _)| (0..s.store.n_items()).filter_map(|i| s.store.item(i).and_downcast::<MediaObject>().map(|o| o.id())).collect::<Vec<_>>()).collect();
-        let caches = self.ctx.net.caches().clone();
-        let handle = self.ctx.net.spawn(async move {
-            tokio::task::spawn_blocking(move || ids.into_iter().filter(|id| caches.disk().has_tracks(id)).collect::<std::collections::HashSet<String>>()).await.unwrap_or_default()
-        });
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let cached = handle.await.unwrap_or_default();
-            let Some(page) = weak.upgrade() else { return };
-            if page.ctx.online.is_online() {
-                return;
-            }
-            for (section, cacheable) in &sections {
-                // Downloads and the playlists kept on this device need no network.
-                let available = |id: &str| id == DOWNLOADS_ID || crate::local_library::is_local(id) || (*cacheable && cached.contains(id));
-                // The list shows the filtered model, so its rows follow that order.
-                for (i, row) in list_rows(&section.list).into_iter().enumerate() {
-                    let id = section.shown.item(i as u32).and_downcast::<MediaObject>().map(|o| o.id()).unwrap_or_default();
-                    set_available(row.upcast_ref(), available(&id));
-                }
-                for card in section.cards.borrow().iter() {
-                    set_available(card.widget().upcast_ref(), available(&card.item().id));
-                }
-            }
-        });
+        self.error = None;
+        self.load_from_disk_or_local();
+        if self.signed_in() && self.core.online.is_online() {
+            self.fetch_remote(cx);
+        }
+        self.apply_offline_state(cx);
+        cx.notify();
     }
 
-    pub fn clear(&self) {
-        for section in self.sections.iter().chain(self.upload_sections.iter()) {
-            section.store.remove_all();
-        }
-        self.apply_layout();
-    }
-
-    /// Fan the library calls out on the runtime; each section renders as its call returns.
-    pub fn load_library(self: &Rc<Self>, silent: bool) {
-        if self.is_loading.replace(true) {
+    /// Grey out cards that cannot be opened while offline.
+    pub fn apply_offline_state(&mut self, cx: &mut Context<Self>) {
+        if self.core.online.is_online() {
+            self.offline_cached.clear();
+            cx.notify();
             return;
         }
-        // Port of the _offline_db fallbacks in get_library_*: the last library
-        // that loaded is on disk, so the page is never blank at startup, offline
-        // or while the session is still being checked.
-        let signed_out = matches!(self.ctx.net.client().auth_state(), crate::net::ytmusic::AuthState::Anonymous);
-        if signed_out {
-            forget_library(&self.ctx.paths);
-            // Signed out, the library is what lives on this device.
-            sync_store(&self.sections[0].store, with_local_items(&self.ctx, Vec::new()));
-            sync_store(&self.sections[1].store, saved_albums(&self.ctx));
-            sync_store(&self.sections[2].store, self.ctx.local.subscriptions());
-            self.apply_layout();
-        } else if self.sections[0].store.n_items() == 0 {
-            self.fill_from_disk();
+        let mut ids: Vec<String> = Vec::new();
+        for item in self.playlists.iter().chain(self.albums.iter()).chain(self.upload_albums.iter()) {
+            if item.id != DOWNLOADS_ID && !item.id.is_empty() && !crate::local_library::is_local(&item.id) {
+                ids.push(item.id.clone());
+            }
         }
-        if !self.ctx.player.state().authenticated() || !self.ctx.online.is_online() {
-            self.is_loading.set(false);
+        if ids.is_empty() {
+            self.offline_cached.clear();
+            cx.notify();
             return;
         }
-        if !silent && self.sections[0].store.n_items() == 0 {
-            self.loading.set_visible(true);
-        }
-        let api = self.ctx.net.client().api();
-        let net = self.ctx.net.clone();
-        let playlists = net.spawn(library::library_playlists(api.clone()));
-        let albums = net.spawn(library::library_albums(api.clone()));
-        let artists = net.spawn(library::library_subscriptions(api.clone()));
-        let up_albums = net.spawn(library::upload_albums(api.clone()));
-        let up_artists = net.spawn(library::upload_artists(api));
-
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let results = [playlists.await, albums.await, artists.await, up_albums.await, up_artists.await];
-            let Some(page) = weak.upgrade() else { return };
-            let targets = [&page.sections[0], &page.sections[1], &page.sections[2], &page.upload_sections[0], &page.upload_sections[1]];
-            let mut saved = read_library(&page.ctx.paths);
-            let (mut fresh_playlists, mut fresh_albums) = (None, None);
-            for ((result, section), label) in results.into_iter().zip(targets).zip(LIBRARY_LABELS) {
-                match result {
-                    Ok(Ok(mut items)) => {
-                        saved.insert(label.to_owned(), items.clone());
-                        match label {
-                            "playlists" => fresh_playlists = Some(items.clone()),
-                            "albums" => fresh_albums = Some(items.clone()),
-                            _ => {}
-                        }
-                        if label == "playlists" {
-                            items = with_local_items(&page.ctx, items);
-                        }
-                        if label == "artists" {
-                            page.ctx.net.caches().add_subscriptions(items.iter().map(|i| i.id.clone()));
-                        }
-                        sync_store(&section.store, items);
+        let caches = self.core.net.caches().clone();
+        let handle = self.core.net.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut cached = HashSet::new();
+                for id in ids {
+                    if caches.disk().has_tracks(&id) {
+                        cached.insert(id);
                     }
-                    Ok(Err(err)) => tracing::warn!(%err, label, "library fetch failed"),
-                    Err(_) => {}
                 }
-            }
-            // A playlist page asks "is this saved" as it opens. The answer is here already,
-            // and without it the page fetched the whole library again and showed the star seconds late.
-            if let (Some(playlists), Some(albums)) = (fresh_playlists, fresh_albums) {
-                let caches = page.ctx.net.caches();
-                caches.set_library_ids(crate::net::playlists::library_ids_of(&playlists, &albums));
-                caches.set_library_playlists(playlists);
-            }
-            write_library(&page.ctx.paths, saved);
-            let has_uploads = page.upload_sections.iter().any(|s| s.store.n_items() > 0);
-            page.empty_uploads.set_visible(!has_uploads);
-            page.loading.set_visible(false);
-            page.uploads_loading.set_visible(false);
-            page.is_loading.set(false);
-            page.loaded_at.set(Some(std::time::Instant::now()));
-            page.apply_layout();
-            page.apply_offline_state();
-            if let Some(done) = page.on_refresh_done.borrow_mut().take() {
-                done();
-            }
+                cached
+            })
+            .await
+            .unwrap_or_default()
         });
-    }
-
-    /// Show the library as it last loaded.
-    fn fill_from_disk(self: &Rc<Self>) {
-        let mut saved = read_library(&self.ctx.paths);
-        if saved.is_empty() {
-            return;
-        }
-        // Until the network answers, the library as it last loaded says what is saved.
-        let caches = self.ctx.net.caches();
-        if caches.library_ids().is_none() && self.ctx.player.state().authenticated() {
-            let empty = Vec::new();
-            caches.set_library_ids(crate::net::playlists::library_ids_of(saved.get("playlists").unwrap_or(&empty), saved.get("albums").unwrap_or(&empty)));
-        }
-        let targets = [&self.sections[0], &self.sections[1], &self.sections[2], &self.upload_sections[0], &self.upload_sections[1]];
-        for (section, label) in targets.into_iter().zip(LIBRARY_LABELS) {
-            let mut items = saved.remove(label).unwrap_or_default();
-            if label == "playlists" {
-                items = with_local_items(&self.ctx, items);
-            }
-            sync_store(&section.store, items);
-        }
-        self.empty_uploads.set_visible(!self.upload_sections.iter().any(|s| s.store.n_items() > 0));
-        self.apply_layout();
-        self.apply_offline_state();
-    }
-
-    fn view_mode(&self) -> String {
-        self.ctx.paths.read_prefs().get("library_view_mode").and_then(|v| v.as_str()).filter(|m| VIEW_MODES.contains(m)).unwrap_or(DEFAULT_VIEW_MODE).to_owned()
-    }
-
-    /// Icon shows the mode the next click switches to, Nautilus style.
-    fn sync_view_toggle(&self) {
-        if self.view_mode() == "grid" {
-            self.view_toggle.set_icon_name("view-list-symbolic");
-            self.view_toggle.set_tooltip_text(Some(&tr!("Switch to list view")));
-        } else {
-            self.view_toggle.set_icon_name("view-grid-symbolic");
-            self.view_toggle.set_tooltip_text(Some(&tr!("Switch to grid view")));
-        }
-    }
-
-    /// Port of LibraryPage.filter_content: the global search bar filters the
-    /// library's own cards instead of searching YouTube, and a section the
-    /// query empties goes with it. Uploads filter too, so whichever sub-tab
-    /// is showing reacts.
-    pub fn filter_content(&self, text: &str) {
-        self.query.replace(text.trim().to_lowercase());
-        for section in self.sections.iter().chain(self.upload_sections.iter()) {
-            section.filter.changed(gtk::FilterChange::Different);
-        }
-        self.apply_layout();
-    }
-
-    fn apply_layout(&self) {
-        let show_grid = self.view_mode() == "grid";
-        for section in self.sections.iter().chain(self.upload_sections.iter()) {
-            section.list.set_visible(!show_grid);
-            section.grid.set_visible(show_grid);
-            section.root.set_visible(section.shown.n_items() > 0);
-        }
-        self.sync_view_toggle();
-    }
-
-    /// The list binds to the store; the grid rebuilds from it on every change.
-    /// Port of _on_artist_activated for uploads: a page of that artist's
-    /// uploaded songs, filled once the fetch lands.
-    fn open_upload_artist(&self, item: &MediaItem) {
-        let (browse_id, name) = (item.id.clone(), item.title.clone());
-        let _ = self.root.activate_action("win.open-upload-artist", Some(&(browse_id, name).to_variant()));
-    }
-
-    /// A card whose picture changed, though its address looks the same.
-    ///
-    /// Clearing the thumbnail makes the next sync see a difference and rebind
-    /// that one row with the fresh address, rather than keeping the picture it
-    /// already has.
-    pub fn invalidate_card(self: &Rc<Self>, playlist_id: &str) {
-        let Some(section) = self.sections.first() else { return };
-        for index in 0..section.store.n_items() {
-            let Some(object) = section.store.item(index).and_downcast::<MediaObject>() else { continue };
-            let item = object.item();
-            if item.id != playlist_id {
-                continue;
-            }
-            if let Some(url) = &item.thumb {
-                crate::ui::cover::forget_texture(url);
-            }
-            section.store.splice(index, 1, &[MediaObject::new(MediaItem { thumb: None, ..item })]);
-            return;
-        }
-    }
-
-    /// Demo hook: switch to the uploads tab.
-    pub fn show_uploads_for_demo(&self) {
-        self.uploads_tab.set_active(true);
-    }
-
-    /// Demo hook: what each library playlist card offers in its menu.
-    pub fn card_menus_for_demo(&self) {
-        let Some(section) = self.sections.first() else { return };
-        for index in 0..section.store.n_items().min(10) {
-            let Some(object) = section.store.item(index).and_downcast::<MediaObject>() else { continue };
-            let item = object.item();
-            if item.kind != ItemKind::Playlist || item.id == DOWNLOADS_ID {
-                continue;
-            }
-            let labels: Vec<String> = playlist_extras(&self.ctx, self.root.upcast_ref(), &item).into_iter().map(|action| action.label).collect();
-            tracing::info!(title = %item.title, id = %item.id, ?labels, "card menu");
-        }
-    }
-
-    /// Demo hook: open the new playlist dialog.
-    pub fn new_playlist_for_demo(self: &Rc<Self>) {
-        self.ask_new_playlist();
-    }
-
-    /// Create a playlist through the shared dialog, then open it.
-    fn ask_new_playlist(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        crate::ui::playlist_ops::ask_new_playlist(&self.ctx, &self.root, move |id, title| {
-            let Some(page) = weak.upgrade() else { return };
-            if crate::local_library::is_local(&id) {
-                page.refresh_local_items();
-            } else {
-                page.load_library(true);
-            }
-            page.ctx.nav.go(NavRequest::Playlist { id, title, thumb: None });
-        });
-    }
-
-    /// Re-read the local playlists into the Playlists section without a network round trip.
-    pub fn refresh_local_items(self: &Rc<Self>) {
-        let store = &self.sections[0].store;
-        let signed_in = self.ctx.net.client().is_authenticated();
-        // Signed out, every card comes from this device and is read again below.
-        let remote: Vec<MediaItem> = (0..store.n_items())
-            .filter_map(|i| store.item(i).and_downcast::<MediaObject>().map(|o| o.item()))
-            .filter(|item| signed_in && item.id != DOWNLOADS_ID && !crate::local_library::is_local(&item.id))
-            .collect();
-        sync_store(store, with_local_items(&self.ctx, remote));
-        if !signed_in {
-            sync_store(&self.sections[1].store, saved_albums(&self.ctx));
-            sync_store(&self.sections[2].store, self.ctx.local.subscriptions());
-        }
-        self.apply_layout();
-    }
-
-    fn bind_section(self: &Rc<Self>, section: &Rc<Section>) {
-        let ctx = self.ctx.clone();
-        section.list.bind_model(Some(&section.shown), move |object| {
-            let item = object.downcast_ref::<MediaObject>().map(MediaObject::item).unwrap_or_default();
-            let row = list_row(&ctx, &item);
-            if item.id != DOWNLOADS_ID {
-                attach_playlist_menu(&ctx, &row, item.clone());
-            }
-            row.upcast()
-        });
-        let weak_page = Rc::downgrade(self);
-        let weak_section = Rc::downgrade(section);
-        section.list.connect_row_activated(move |list, row| {
-            let (Some(page), Some(section)) = (weak_page.upgrade(), weak_section.upgrade()) else { return };
-            let _ = list;
-            if let Some(item) = section.shown.item(row.index().max(0) as u32).and_downcast::<MediaObject>() {
-                page.activate(&item.item());
-            }
-        });
-        let weak_page = Rc::downgrade(self);
-        let weak_section = Rc::downgrade(section);
-        section.shown.connect_items_changed(move |_, _, _, _| {
-            if let (Some(page), Some(section)) = (weak_page.upgrade(), weak_section.upgrade()) {
-                page.rebuild_grid(&section);
-            }
-        });
-    }
-
-    fn rebuild_grid(self: &Rc<Self>, section: &Rc<Section>) {
-        section.grid.remove_all();
-        section.cards.borrow_mut().clear();
-        for i in 0..section.shown.n_items() {
-            let Some(item) = section.shown.item(i).and_downcast::<MediaObject>().map(|o| o.item()) else { continue };
-            let (subtitle, fallback_icon, custom_icon) = card_style(&item);
-            let card = MediaCard::new(&self.ctx, item.clone(), CardOptions { title_lines: 2, subtitle: Some(subtitle), fallback_icon, custom_icon });
-            let weak = Rc::downgrade(self);
-            card.connect_clicked(move |item| {
-                if let Some(page) = weak.upgrade() {
-                    page.activate(item);
+        cx.spawn(async move |this, cx| {
+            let cached = handle.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if !this.core.online.is_online() {
+                    this.offline_cached = cached;
+                    cx.notify();
                 }
             });
-            if item.id != DOWNLOADS_ID {
-                attach_playlist_menu(&self.ctx, card.widget(), item.clone());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Forget the cached picture of one playlist card so it reloads.
+    pub fn invalidate_card(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self.playlists.iter().find(|item| item.id == playlist_id) {
+            if let Some(url) = item.thumb.as_deref().filter(|url| !url.is_empty()) {
+                self.core.cover.forget(url);
             }
-            section.grid.append(card.widget());
-            section.cards.borrow_mut().push(card);
         }
-        self.apply_layout();
-        // New cards start live; offline they take the grey like the list rows.
-        if !self.ctx.online.is_online() {
-            self.apply_offline_state();
+        cx.notify();
+    }
+
+    fn signed_in(&self) -> bool {
+        matches!(self.core.net.client().auth_state(), AuthState::Authenticated(_))
+    }
+
+    fn signed_out(&self) -> bool {
+        matches!(self.core.net.client().auth_state(), AuthState::Anonymous | AuthState::Invalid(_))
+    }
+
+    fn on_auth_changed(&mut self, state: AuthState, cx: &mut Context<Self>) {
+        if self.last_auth == state {
+            return;
+        }
+        self.last_auth = state.clone();
+        match state {
+            AuthState::Authenticated(_) => {
+                if self.playlists.is_empty() {
+                    self.load_from_disk_or_local();
+                }
+                if self.core.online.is_online() {
+                    self.fetch_remote(cx);
+                }
+                self.apply_offline_state(cx);
+            }
+            AuthState::Anonymous | AuthState::Invalid(_) => {
+                forget_library(&self.core.paths);
+                self.loading = false;
+                self.error = None;
+                self.offline_cached.clear();
+                self.playlists.clear();
+                self.albums.clear();
+                self.artists.clear();
+                self.upload_albums.clear();
+                self.upload_artists.clear();
+                self.load_from_disk_or_local();
+                self.apply_offline_state(cx);
+            }
+            AuthState::Unverified => {
+                if self.playlists.is_empty() {
+                    self.load_from_disk_or_local();
+                }
+                self.apply_offline_state(cx);
+            }
         }
     }
 
-    /// Port of the grid and list activation handlers.
-    fn activate(&self, item: &MediaItem) {
+    fn load_from_disk_or_local(&mut self) {
+        if self.signed_out() {
+            forget_library(&self.core.paths);
+            self.playlists = with_local_items(&self.core, Vec::new());
+            self.albums = saved_albums(&self.core);
+            self.artists = self.core.local.subscriptions();
+            self.upload_albums.clear();
+            self.upload_artists.clear();
+            return;
+        }
+        let mut saved = read_library(&self.core.paths);
+        if saved.is_empty() {
+            self.playlists = with_local_items(&self.core, Vec::new());
+            return;
+        }
+        let empty = Vec::new();
+        if self.core.net.caches().library_ids().is_none() {
+            let playlists = saved.get("playlists").unwrap_or(&empty);
+            let albums = saved.get("albums").unwrap_or(&empty);
+            self.core
+                .net
+                .caches()
+                .set_library_ids(crate::net::playlists::library_ids_of(playlists, albums));
+        }
+        self.playlists = with_local_items(&self.core, saved.remove("playlists").unwrap_or_default());
+        self.albums = saved.remove("albums").unwrap_or_default();
+        self.artists = saved.remove("artists").unwrap_or_default();
+        self.upload_albums = saved.remove("upload albums").unwrap_or_default();
+        self.upload_artists = saved.remove("upload artists").unwrap_or_default();
+    }
+
+    fn fetch_remote(&mut self, cx: &mut Context<Self>) {
+        if self.loading || !self.signed_in() || !self.core.online.is_online() {
+            return;
+        }
+        self.loading = true;
+        self.error = None;
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let net = self.core.net.clone();
+        let playlists = net.spawn(crate::net::library::library_playlists(api.clone()));
+        let albums = net.spawn(crate::net::library::library_albums(api.clone()));
+        let artists = net.spawn(crate::net::library::library_subscriptions(api.clone()));
+        let upload_albums = net.spawn(crate::net::library::upload_albums(api.clone()));
+        let upload_artists = net.spawn(crate::net::library::upload_artists(api));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = [playlists.await, albums.await, artists.await, upload_albums.await, upload_artists.await];
+            let _ = this.update(cx, |this, cx| {
+                this.apply_fetch_results(results, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_fetch_results(
+        &mut self,
+        results: [Result<Result<Vec<MediaItem>, crate::net::ytmusic::NetError>, tokio::task::JoinError>; 5],
+        cx: &mut Context<Self>,
+    ) {
+        if self.signed_out() {
+            self.loading = false;
+            cx.notify();
+            return;
+        }
+        let mut saved = read_library(&self.core.paths);
+        let mut fresh_playlists: Option<Vec<MediaItem>> = None;
+        let mut fresh_albums: Option<Vec<MediaItem>> = None;
+        let mut any_ok = false;
+        for (index, result) in results.into_iter().enumerate() {
+            let label = LIBRARY_LABELS[index];
+            match result {
+                Ok(Ok(items)) => {
+                    any_ok = true;
+                    saved.insert(label.to_owned(), items.clone());
+                    match index {
+                        0 => {
+                            fresh_playlists = Some(items.clone());
+                            self.playlists = with_local_items(&self.core, items);
+                        }
+                        1 => {
+                            fresh_albums = Some(items.clone());
+                            self.albums = items;
+                        }
+                        2 => {
+                            self.core.net.caches().add_subscriptions(items.iter().map(|item| item.id.clone()));
+                            self.artists = items;
+                        }
+                        3 => self.upload_albums = items,
+                        4 => self.upload_artists = items,
+                        _ => {}
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, label, "library fetch failed");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, label, "library fetch task failed");
+                }
+            }
+        }
+        if let (Some(playlists), Some(albums)) = (&fresh_playlists, &fresh_albums) {
+            let caches = self.core.net.caches();
+            caches.set_library_ids(crate::net::playlists::library_ids_of(playlists, albums));
+            caches.set_library_playlists(playlists.clone());
+        }
+        write_library(&self.core.paths, saved);
+        self.loading = false;
+        if !any_ok {
+            self.error = Some(tr!("Couldn't refresh your library. Check your connection."));
+        } else {
+            self.error = None;
+        }
+        self.apply_offline_state(cx);
+        cx.notify();
+    }
+
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        if self.signed_out() {
+            self.load_from_disk_or_local();
+        } else {
+            let signed_in = self.core.net.client().is_authenticated();
+            let remote: Vec<MediaItem> = self
+                .playlists
+                .iter()
+                .filter(|item| {
+                    item.id != DOWNLOADS_ID
+                        && !crate::local_library::is_local(&item.id)
+                        && (signed_in || !self.core.local.is_saved(&item.id))
+                })
+                .cloned()
+                .collect();
+            self.playlists = with_local_items(&self.core, remote);
+            if !signed_in {
+                self.albums = saved_albums(&self.core);
+                self.artists = self.core.local.subscriptions();
+            }
+        }
+        self.apply_offline_state(cx);
+        cx.notify();
+    }
+
+    fn activate(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        if item.kind == ItemKind::Playlist && item.id == DOWNLOADS_ID {
+            root.update(cx, |root, cx| root.open_downloads(cx));
+            return;
+        }
         match item.kind {
-            ItemKind::Playlist if item.id == DOWNLOADS_ID => {
-                let _ = self.root.activate_action("win.open-downloads", None);
+            ItemKind::Playlist => {
+                let (id, title, thumb) = (item.id.clone(), item.title.clone(), item.thumb.clone());
+                root.update(cx, |root, cx| root.open_playlist(id, title, thumb, false, cx));
             }
-            ItemKind::Playlist => self.ctx.nav.go(NavRequest::Playlist { id: item.id.clone(), title: item.title.clone(), thumb: item.thumb.clone() }),
-            ItemKind::Album => self.ctx.nav.go(NavRequest::Album { id: item.id.clone(), title: item.title.clone(), thumb: item.thumb.clone() }),
-            // An uploaded artist has no artist page, only the songs of theirs
-            // that were uploaded.
-            ItemKind::Artist if item.id.starts_with("FEmusic_library_privately_owned_artist") => {
-                self.open_upload_artist(item);
+            ItemKind::Album => {
+                let (id, title, thumb) = (item.id.clone(), item.title.clone(), item.thumb.clone());
+                root.update(cx, |root, cx| root.open_playlist(id, title, thumb, true, cx));
             }
-            ItemKind::Artist => self.ctx.nav.go(NavRequest::Artist { id: Some(item.id.clone()), name: item.title.clone() }),
+            ItemKind::Artist if is_upload_artist(item) => {
+                let (id, title) = (item.id.clone(), item.title.clone());
+                root.update(cx, |root, cx| root.open_upload_artist(id, title, cx));
+            }
+            ItemKind::Artist => {
+                let (id, title) = (item.id.clone(), item.title.clone());
+                root.update(cx, |root, cx| root.open_artist(Some(id), title, cx));
+            }
             _ => {}
         }
     }
-}
 
-impl Section {
-    fn new(title: &str, action: Option<&gtk::Button>, query: &Rc<RefCell<String>>, sort: &Rc<Cell<u32>>) -> Rc<Self> {
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).visible(false).build();
-        let header = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).height_request(34).build();
-        header.append(&gtk::Label::builder().label(title).css_classes(["heading"]).halign(gtk::Align::Start).valign(gtk::Align::Center).hexpand(true).build());
-        if let Some(action) = action {
-            header.append(action);
+    fn set_sort(&mut self, sort: u32, cx: &mut Context<Self>) {
+        self.sort = sort.min(SORT_LABELS.len() as u32 - 1);
+        let sort = self.sort;
+        self.core.paths.update_prefs(|prefs| {
+            prefs.insert(SORT_PREF.into(), serde_json::json!(sort));
+        });
+        cx.notify();
+    }
+
+    fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Grid => ViewMode::List,
+            ViewMode::List => ViewMode::Grid,
+        };
+        let mode = match self.view_mode {
+            ViewMode::Grid => "grid",
+            ViewMode::List => "list",
+        };
+        self.core.paths.update_prefs(|prefs| {
+            prefs.insert(VIEW_PREF.into(), serde_json::Value::String(mode.to_owned()));
+        });
+        cx.notify();
+    }
+
+    fn queue_collection(&mut self, tracks: Vec<Track>, source: QueueSource, mode: CollectionMode, cx: &mut Context<Self>) {
+        let tracks: Vec<Track> = tracks.into_iter().filter(|track| !track.video_id.0.is_empty() && track.is_available).collect();
+        if tracks.is_empty() {
+            self.root.update(cx, |root, cx| root.toast(tr!("Nothing to play"), cx));
+            return;
         }
-        root.append(&header);
-        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list", "songs-list"]).build();
-        root.append(&list);
-        let grid = CardGrid::new();
-        grid.set_valign(gtk::Align::Start);
-        grid.set_visible(false);
-        root.append(&grid);
-        let store = gio::ListStore::new::<MediaObject>();
-        let query = query.clone();
-        let filter = gtk::CustomFilter::new(move |object| {
-            let query = query.borrow();
-            query.is_empty() || object.downcast_ref::<MediaObject>().is_some_and(|object| matches_query(&object.item(), &query))
-        });
-        let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
-        let (sort, positions) = (sort.clone(), store.clone());
-        let sorter = gtk::CustomSorter::new(move |a, b| {
-            let row = |object: &glib::Object| {
-                let item = object.downcast_ref::<MediaObject>().map(MediaObject::item).unwrap_or_default();
-                SortRow { pinned: PINNED.contains(&item.id.as_str()), title: item.title.to_lowercase(), position: positions.find(object).unwrap_or(0) }
-            };
-            compare_rows(sort.get(), &row(a), &row(b)).into()
-        });
-        let shown = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
-        Rc::new(Self { root, list, grid, store, shown, filter, sorter, cards: Rc::new(RefCell::new(Vec::new())) })
-    }
-}
-
-/// The lists every library starts with. They stay on top whatever the order.
-const PINNED: [&str; 5] = ["LM", "SS", "SE", DOWNLOADS_ID, crate::local_library::LIKED_ID];
-const SORT_PREF: &str = "library_sort";
-const SORT_RECENT: u32 = 0;
-const SORT_OLDEST: u32 = 1;
-const SORT_NAME: u32 = 2;
-const SORT_NAME_REVERSED: u32 = 3;
-const SORT_LABELS: [&str; 4] = [tr_noop!("Recent"), tr_noop!("Oldest"), tr_noop!("Name (A-Z)"), tr_noop!("Name (Z-A)")];
-
-struct SortRow {
-    pinned: bool,
-    title: String,
-    /// Where the row sits in the order YouTube sent, most recent first.
-    position: u32,
-}
-
-fn compare_rows(sort: u32, a: &SortRow, b: &SortRow) -> std::cmp::Ordering {
-    let order = match sort {
-        SORT_OLDEST => b.position.cmp(&a.position),
-        SORT_NAME => a.title.cmp(&b.title),
-        SORT_NAME_REVERSED => b.title.cmp(&a.title),
-        SORT_RECENT | _ => a.position.cmp(&b.position),
-    };
-    b.pinned.cmp(&a.pinned).then(if a.pinned && b.pinned { a.position.cmp(&b.position) } else { order })
-}
-
-/// Port of _apply_library_filter's match: the title, and for an album the
-/// artists behind it as well.
-fn matches_query(item: &MediaItem, query: &str) -> bool {
-    if item.title.to_lowercase().contains(query) {
-        return true;
-    }
-    item.kind == ItemKind::Album && item.artists_text().to_lowercase().contains(query)
-}
-
-/// The synthetic Downloads playlist library.py inserts at index one.
-/// Section names, in the order load_library fetches them. Also the keys of library_cache.json.
-const LIBRARY_LABELS: [&str; 5] = ["playlists", "albums", "artists", "upload albums", "upload artists"];
-
-type SavedLibrary = std::collections::HashMap<String, Vec<MediaItem>>;
-
-fn library_file(paths: &crate::paths::Paths) -> std::path::PathBuf {
-    paths.data_dir.join("library_cache.json")
-}
-
-fn read_library(paths: &crate::paths::Paths) -> SavedLibrary {
-    std::fs::read(library_file(paths)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
-}
-
-fn write_library(paths: &crate::paths::Paths, library: SavedLibrary) {
-    let path = library_file(paths);
-    // Off the GTK thread: a big library is a few hundred kilobytes of JSON.
-    std::thread::spawn(move || match serde_json::to_vec(&library) {
-        Ok(bytes) => {
-            if let Err(err) = std::fs::write(&path, bytes) {
-                tracing::debug!(%err, "library cache not saved");
+        let count = tracks.len();
+        match mode {
+            CollectionMode::Play => self.core.player.play_tracks(tracks, 0, false, Some(source), false),
+            CollectionMode::Next => {
+                self.core.player.add_to_queue(tracks, true);
+                let root = self.root.clone();
+                root.update(cx, |root, cx| {
+                    root.toast(trn!("Playing {n} track next", "Playing {n} tracks next", count), cx);
+                });
+            }
+            CollectionMode::Queue => {
+                self.core.player.add_to_queue(tracks, false);
+                let root = self.root.clone();
+                root.update(cx, |root, cx| {
+                    root.toast(trn!("Added {n} track to queue", "Added {n} tracks to queue", count), cx);
+                });
             }
         }
-        Err(err) => tracing::debug!(%err, "library cache not encoded"),
+    }
+
+    fn start_collection(&mut self, item: MediaItem, mode: CollectionMode, cx: &mut Context<Self>) {
+        let source = QueueSource::new(item.id.clone(), item.title.clone());
+        if is_on_device_item(&item) {
+            let tracks = device_tracks(&self.core, &item);
+            self.queue_collection(tracks, source, mode, cx);
+            return;
+        }
+        if !self.core.online.is_online() {
+            let tracks = self.core.net.caches().disk().get(&item.id).map(|cached| cached.tracks).unwrap_or_default();
+            self.queue_collection(tracks, source, mode, cx);
+            return;
+        }
+        let root = self.root.clone();
+        root.update(cx, |root, cx| root.toast(tr!("Loading..."), cx));
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let wanted = item.clone();
+        let handle = self.core.net.spawn(async move { collection_tracks(&*api, &wanted).await.0 });
+        cx.spawn(async move |this, cx| {
+            let tracks = handle.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.queue_collection(tracks, source, mode, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_download_collection(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        if !self.core.online.is_online() {
+            self.root.update(cx, |root, cx| root.toast(tr!("Downloads need an internet connection"), cx));
+            return;
+        }
+        if is_on_device_item(&item) {
+            let tracks = device_tracks(&self.core, &item);
+            if tracks.is_empty() {
+                self.root.update(cx, |root, cx| root.toast(tr!("Nothing here is downloaded"), cx));
+            } else {
+                self.core.downloads.queue_tracks(tracks, &item.title, &item.id);
+                self.root.update(cx, |root, cx| root.toast(tr!("Downloading..."), cx));
+            }
+            return;
+        }
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let wanted = item.clone();
+        let handle = self.core.net.spawn(async move { collection_tracks(&*api, &wanted).await.0 });
+        let title = item.title.clone();
+        let id = item.id.clone();
+        cx.spawn(async move |this, cx| {
+            let tracks = handle.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if tracks.is_empty() {
+                    this.root.update(cx, |root, cx| root.toast(tr!("Nothing to play"), cx));
+                } else {
+                    this.core.downloads.queue_tracks(tracks, &title, &id);
+                    this.root.update(cx, |root, cx| root.toast(tr!("Downloading..."), cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_collection_radio(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        if !self.core.online.is_online() {
+            self.root.update(cx, |root, cx| root.toast(tr!("Radio unavailable"), cx));
+            return;
+        }
+        self.root.update(cx, |root, cx| root.toast(tr!("Starting radio..."), cx));
+        let known = item
+            .playlist_id
+            .clone()
+            .or_else(|| (!item.id.starts_with("MPRE")).then(|| item.id.trim_start_matches("VL").to_owned()));
+        if let Some(playlist_id) = known.filter(|id| !id.is_empty()) {
+            self.core.player.start_radio(None, Some(seed_playlist(&playlist_id)), &item.title);
+            return;
+        }
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let wanted = item.clone();
+        let handle = self.core.net.spawn(async move { collection_tracks(&*api, &wanted).await.1 });
+        let title = item.title.clone();
+        cx.spawn(async move |this, cx| {
+            let playlist_id = handle.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| match playlist_id {
+                Some(playlist_id) => this.core.player.start_radio(None, Some(seed_playlist(&playlist_id)), &title),
+                None => {
+                    this.root.update(cx, |root, cx| root.toast(tr!("Radio unavailable"), cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_artist_radio(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        if !self.core.online.is_online() {
+            self.root.update(cx, |root, cx| root.toast(tr!("Radio unavailable"), cx));
+            return;
+        }
+        self.root.update(cx, |root, cx| root.toast(tr!("Starting radio..."), cx));
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let channel_id = item.id.clone();
+        let handle = self.core.net.spawn(async move { crate::net::artist::get_artist(api, &channel_id).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(artist)) => {
+                    let top_song = artist
+                        .songs
+                        .as_ref()
+                        .and_then(|section| section.results.first())
+                        .map(|track| track.video_id.0.clone())
+                        .filter(|id| !id.is_empty());
+                    match (artist.radio_id, top_song) {
+                        (Some(radio), _) => this.core.player.start_radio(None, Some(radio), &artist.name),
+                        (None, Some(seed)) => this.core.player.start_radio(Some(seed), None, &artist.name),
+                        (None, None) => {
+                            this.root.update(cx, |root, cx| root.toast(tr!("Radio unavailable"), cx));
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "artist radio failed");
+                    this.root.update(cx, |root, cx| root.toast(tr!("Radio unavailable"), cx));
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn delete_remote_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let id_async = id.clone();
+        let handle = self.core.net.spawn(async move { crate::net::playlists::delete_playlist(&*api, &id_async).await });
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(())) => {
+                    this.playlists.retain(|item| item.id != id);
+                    let mut saved = read_library(&this.core.paths);
+                    if let Some(list) = saved.get_mut("playlists") {
+                        list.retain(|item| item.id != id);
+                    }
+                    write_library(&this.core.paths, saved);
+                    this.core.net.caches().clear_library_ids();
+                    this.apply_offline_state(cx);
+                    root.update(cx, |root, cx| root.toast(tr!("Playlist deleted"), cx));
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "delete playlist failed");
+                    root.update(cx, |root, cx| root.toast(tr!("Failed to delete the playlist"), cx));
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn remove_remote_playlist(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let id = item.id.clone();
+        let id_async = id.clone();
+        let handle = self
+            .core
+            .net
+            .spawn(async move { crate::net::playlists::rate_playlist(&*api, &id_async, LikeStatus::Indifferent).await });
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(())) => {
+                    this.playlists.retain(|entry| entry.id != id);
+                    let mut saved = read_library(&this.core.paths);
+                    if let Some(list) = saved.get_mut("playlists") {
+                        list.retain(|entry| entry.id != id);
+                    }
+                    write_library(&this.core.paths, saved);
+                    this.core.net.caches().clear_library_ids();
+                    this.apply_offline_state(cx);
+                    root.update(cx, |root, cx| root.toast(tr!("Removed from library"), cx));
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "remove from library failed");
+                    root.update(cx, |root, cx| root.toast(tr!("Failed to remove"), cx));
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn unsubscribe_remote_artist(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let id = item.id.clone();
+        let id_async = id.clone();
+        let handle = self.core.net.spawn(async move { crate::net::artist::unsubscribe(&*api, &id_async).await });
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(())) => {
+                    this.core.net.caches().set_subscribed(&id, false);
+                    this.artists.retain(|entry| entry.id != id);
+                    let mut saved = read_library(&this.core.paths);
+                    if let Some(list) = saved.get_mut("artists") {
+                        list.retain(|entry| entry.id != id);
+                    }
+                    write_library(&this.core.paths, saved);
+                    this.apply_offline_state(cx);
+                    root.update(cx, |root, cx| root.toast(tr!("Unsubscribed"), cx));
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "unsubscribe failed");
+                    root.update(cx, |root, cx| root.toast(tr!("Failed to remove"), cx));
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn delete_upload_entity(&mut self, entity_id: String, cx: &mut Context<Self>) {
+        let api: Arc<dyn Browse> = self.core.net.client().api();
+        let id_async = entity_id.clone();
+        let handle = self.core.net.spawn(async move { crate::net::uploads::delete_entity(&*api, &id_async).await });
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(())) => {
+                    this.upload_albums.retain(|item| item.id != entity_id);
+                    let mut saved = read_library(&this.core.paths);
+                    if let Some(list) = saved.get_mut("upload albums") {
+                        list.retain(|item| item.id != entity_id);
+                    }
+                    write_library(&this.core.paths, saved);
+                    this.apply_offline_state(cx);
+                    root.update(cx, |root, cx| root.toast(tr!("Upload deleted"), cx));
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "delete upload failed");
+                    root.update(cx, |root, cx| root.toast(tr!("Failed to delete the upload"), cx));
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    fn section(
+        &self,
+        cx: &mut Context<Self>,
+        title: String,
+        key: &'static str,
+        items: Vec<MediaItem>,
+        cacheable: bool,
+        show_new_playlist: bool,
+    ) -> AnyElement {
+        let theme = theme_for(cx);
+        let page = cx.entity();
+        let online = self.core.online.is_online();
+        let mut header = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(section_title(title, &theme));
+        if show_new_playlist {
+            let core_cb = self.core.clone();
+            let root_cb = self.root.clone();
+            header = header.child(
+                secondary_pill(
+                    "library-new-playlist",
+                    Some(tr!("New Playlist")),
+                    Some(IconName::Plus),
+                    &theme,
+                    move |_, window, cx| {
+                        crate::ui::playlist_dialogs::open_create_playlist(core_cb.clone(), root_cb.clone(), window, cx);
+                    },
+                )
+                .small(),
+            );
+        }
+        let current_id = self.core.player.state().video_id();
+        let queue_source = self.core.player.queue_source_id();
+        let body: AnyElement = if self.view_mode == ViewMode::Grid {
+            let cards: Vec<AnyElement> = items
+                .iter()
+                .map(|item| {
+                    let playing = item.id.as_str() == current_id.as_str()
+                        || queue_source.as_deref() == Some(item.id.as_str());
+                    let available = online
+                        || item.id == DOWNLOADS_ID
+                        || crate::local_library::is_local(&item.id)
+                        || (cacheable && self.offline_cached.contains(&item.id));
+                    let downloaded = item_is_downloaded(&self.core, item);
+                    render_item_card(
+                        page.clone(),
+                        self.core.clone(),
+                        self.root.clone(),
+                        &theme,
+                        item.clone(),
+                        key,
+                        available,
+                        playing,
+                        downloaded,
+                    )
+                })
+                .collect();
+            div().flex().flex_row().flex_wrap().gap_4().w_full().children(cards).into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = items
+                .iter()
+                .map(|item| {
+                    let playing = item.id.as_str() == current_id.as_str()
+                        || queue_source.as_deref() == Some(item.id.as_str());
+                    let available = online
+                        || item.id == DOWNLOADS_ID
+                        || crate::local_library::is_local(&item.id)
+                        || (cacheable && self.offline_cached.contains(&item.id));
+                    let downloaded = item_is_downloaded(&self.core, item);
+                    render_item_row(
+                        page.clone(),
+                        self.core.clone(),
+                        self.root.clone(),
+                        &theme,
+                        item.clone(),
+                        key,
+                        available,
+                        playing,
+                        downloaded,
+                    )
+                })
+                .collect();
+            div().v_flex().gap_1().w_full().children(rows).into_any_element()
+        };
+        div().v_flex().gap_3().w_full().child(header).child(body).into_any_element()
+    }
+}
+
+impl Render for LibraryPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme_for(cx);
+        let online = self.core.online.is_online();
+        let tab_bar = TabBar::new("library-tabs")
+            .selected_index(match self.tab {
+                LibraryTab::Library => 0,
+                LibraryTab::Uploads => 1,
+            })
+            .children([ComponentTab::new().label(tr!("Library")), ComponentTab::new().label(tr!("Uploads"))])
+            .pill()
+            .small()
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.tab = if *index == 0 { LibraryTab::Library } else { LibraryTab::Uploads };
+                cx.notify();
+            }));
+
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if self.tab == LibraryTab::Library {
+            let page_sort = cx.entity();
+            let current_sort = self.sort;
+            let sort_label = crate::i18n::gettext(SORT_LABELS[self.sort as usize]);
+            let sort_button = Button::new("library-sort")
+                .ghost()
+                .small()
+                .rounded_full()
+                .label(sort_label)
+                .icon(icon(IconName::ArrowUpDown, 14.0, theme.dim_fg))
+                .tooltip("Sort")
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for (index, label) in SORT_LABELS.iter().enumerate() {
+                        let page_cb = page_sort.clone();
+                        let label = crate::i18n::gettext(*label);
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(index == current_sort as usize)
+                                .on_click(move |_, _, cx| {
+                                    let _ = page_cb.update(cx, |this, cx| this.set_sort(index as u32, cx));
+                                }),
+                        );
+                    }
+                    menu
+                });
+            actions.push(sort_button.into_any_element());
+
+            let next_icon = if self.view_mode == ViewMode::Grid { IconName::LayoutList } else { IconName::LayoutGrid };
+            let next_tip = if self.view_mode == ViewMode::Grid {
+                "Switch to list view"
+            } else {
+                "Switch to grid view"
+            };
+            let page_view = cx.entity();
+            actions.push(
+                icon_button(
+                    "library-view-toggle",
+                    next_icon,
+                    17.0,
+                    theme.dim_fg,
+                    Some(next_tip),
+                    move |_, _, cx| {
+                        let _ = page_view.update(cx, |this, cx| this.toggle_view(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+        } else {
+            let root_all = self.root.clone();
+            actions.push(
+                icon_button(
+                    "library-all-uploads",
+                    IconName::ListMusic,
+                    18.0,
+                    if online { theme.fg } else { theme.dim_fg },
+                    Some("All Uploaded Songs"),
+                    move |_, _, cx| {
+                        root_all.update(cx, |root, cx| root.open_uploads(cx));
+                    },
+                )
+                .disabled(!online)
+                .into_any_element(),
+            );
+            let root_upload = self.root.clone();
+            actions.push(
+                icon_button(
+                    "library-upload-songs",
+                    IconName::Upload,
+                    18.0,
+                    if online { theme.fg } else { theme.dim_fg },
+                    Some("Upload Songs"),
+                    move |_, window, cx| {
+                        root_up_upload(&root_upload, window, cx);
+                    },
+                )
+                .disabled(!online)
+                .into_any_element(),
+            );
+        }
+
+        let header = div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px(px(24.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.view_bg)
+            .child(tab_bar)
+            .child(div().flex_1())
+            .children(actions);
+
+        let playlists = visible_items(&self.playlists, self.sort, &self.query);
+        let albums = visible_items(&self.albums, self.sort, &self.query);
+        let artists = visible_items(&self.artists, self.sort, &self.query);
+        let upload_albums = visible_items(&self.upload_albums, self.sort, &self.query);
+        let upload_artists = visible_items(&self.upload_artists, self.sort, &self.query);
+
+        let mut content: Vec<AnyElement> = Vec::new();
+
+        if let Some(message) = self.error.clone() {
+            let page_retry = cx.entity();
+            content.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(theme.card_bg)
+                    .child(icon(IconName::TriangleAlert, 16.0, theme.warning))
+                    .child(div().flex_1().text_size(px(13.)).text_color(theme.dim_fg).child(message))
+                    .child(
+                        Button::new("library-retry")
+                            .ghost()
+                            .small()
+                            .label(tr!("Retry"))
+                            .on_click(move |_, _, cx| {
+                                let _ = page_retry.update(cx, |this, cx| this.refresh(cx));
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if self.loading {
+            content.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(spinner(&theme))
+                    .child(div().text_size(px(13.)).text_color(theme.dim_fg).child(tr!("Refreshing Library...")))
+                    .into_any_element(),
+            );
+        }
+
+        let mut any_section = false;
+        match self.tab {
+            LibraryTab::Library => {
+                if !playlists.is_empty() {
+                    content.push(self.section(cx, tr!("Playlists"), "playlists", playlists, true, true));
+                    any_section = true;
+                }
+                if !albums.is_empty() {
+                    content.push(self.section(cx, tr!("Albums"), "albums", albums, true, false));
+                    any_section = true;
+                }
+                if !artists.is_empty() {
+                    content.push(self.section(cx, tr!("Artists"), "artists", artists, false, false));
+                    any_section = true;
+                }
+                if !any_section && !self.loading {
+                    if !self.query.is_empty() {
+                        content.push(
+                            status_block(
+                                IconName::Search,
+                                tr!("No results"),
+                                tr!("Nothing in your library matches your search."),
+                                &theme,
+                                None,
+                            )
+                            .into_any_element(),
+                        );
+                    } else {
+                        content.push(
+                            status_block(
+                                IconName::Library,
+                                tr!("Your library is empty"),
+                                tr!("Playlists and albums you save appear here."),
+                                &theme,
+                                None,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+            }
+            LibraryTab::Uploads => {
+                if !upload_albums.is_empty() {
+                    content.push(self.section(cx, tr!("Albums"), "upload-albums", upload_albums, true, false));
+                    any_section = true;
+                }
+                if !upload_artists.is_empty() {
+                    content.push(self.section(cx, tr!("Artists"), "upload-artists", upload_artists, false, false));
+                    any_section = true;
+                }
+                if !any_section && !self.loading {
+                    if self.query.is_empty() {
+                        content.push(
+                            status_block(
+                                IconName::Upload,
+                                tr!("No uploaded music"),
+                                tr!("Songs you upload to YouTube Music appear here."),
+                                &theme,
+                                None,
+                            )
+                            .into_any_element(),
+                        );
+                    } else {
+                        content.push(
+                            status_block(
+                                IconName::Search,
+                                tr!("No results"),
+                                tr!("Nothing in your uploads matches your search."),
+                                &theme,
+                                None,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+
+        div().v_flex().size_full().bg(theme.view_bg).child(header).child(
+            div().id("library-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .max_w(px(1124.))
+                    .mx_auto()
+                    .px(px(24.))
+                    .pt(px(16.))
+                    .pb(px(32.))
+                    .gap_6()
+                    .children(content),
+            ),
+        )
+    }
+}
+
+fn root_up_upload(root: &Entity<AppRoot>, window: &mut Window, cx: &mut App) {
+    root.update(cx, |root, cx| root.pick_uploads(window, cx));
+}
+
+fn render_item_card(
+    page: Entity<LibraryPage>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    theme: &AppTheme,
+    item: MediaItem,
+    section_key: &'static str,
+    available: bool,
+    playing: bool,
+    downloaded: bool,
+) -> AnyElement {
+    let title = item.shown_title();
+    let subtitle = card_subtitle(&item);
+    let cover: AnyElement = if item.id == DOWNLOADS_ID {
+        div()
+            .size(px(152.))
+            .rounded(px(10.))
+            .bg(theme.window_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(IconName::FolderDown, 52.0, theme.accent_text))
+            .into_any_element()
+    } else if let Some(url) = item.thumb.as_deref().filter(|url| !url.is_empty()) {
+        cover_art(&core.cover, url, "", 152.0, 10.0, theme.window_bg, theme.dim_fg)
+    } else {
+        div()
+            .size(px(152.))
+            .rounded(px(10.))
+            .bg(theme.window_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(placeholder_icon(&item), 48.0, theme.dim_fg))
+            .into_any_element()
+    };
+    let cover = div().relative().size(px(152.)).flex_none().child(cover).when(downloaded, |this| {
+        this.child(
+            div()
+                .absolute()
+                .bottom(px(6.))
+                .right(px(6.))
+                .size(px(22.))
+                .rounded_full()
+                .bg(theme.window_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(IconName::FolderDown, 13.0, theme.accent_text)),
+        )
+    });
+
+    let card_bg = if playing { theme.playing_bg } else { theme.card_bg };
+    let hover_bg = theme.card_hover;
+    let title_color = if playing { theme.playing_fg } else { theme.fg };
+    let page_click = page.clone();
+    let item_click = item.clone();
+    let page_menu = page;
+    let item_menu = item.clone();
+    let core_menu = core.clone();
+    let root_menu = root;
+    let base = div()
+        .id(SharedString::from(format!("library-card-{section_key}-{}", item.id)))
+        .v_flex()
+        .gap_1()
+        .w(px(160.))
+        .flex_none()
+        .p(px(4.))
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(if playing { theme.accent } else { gpui_kit::transparent_black() })
+        .bg(card_bg)
+        .hover(move |style| style.bg(hover_bg))
+        .child(cover)
+        .child(
+            div()
+                .px(px(4.))
+                .pt(px(2.))
+                .w_full()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(title_color)
+                .line_clamp(2)
+                .child(title),
+        )
+        .when(!subtitle.is_empty(), |this| {
+            this.child(
+                div()
+                    .px(px(4.))
+                    .pb(px(2.))
+                    .w_full()
+                    .text_size(px(12.))
+                    .text_color(theme.dim_fg)
+                    .truncate()
+                    .child(subtitle),
+            )
+        });
+
+    if available {
+        base.cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let item = item_click.clone();
+                let _ = page_click.update(cx, |this, cx| this.activate(&item, cx));
+            })
+            .context_menu(move |menu, _, _| {
+                build_library_menu(menu, page_menu.clone(), core_menu.clone(), root_menu.clone(), item_menu.clone())
+            })
+            .into_any_element()
+    } else {
+        base.opacity(0.4).into_any_element()
+    }
+}
+
+fn render_item_row(
+    page: Entity<LibraryPage>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    theme: &AppTheme,
+    item: MediaItem,
+    section_key: &'static str,
+    available: bool,
+    playing: bool,
+    downloaded: bool,
+) -> AnyElement {
+    let title = item.shown_title();
+    let subtitle = row_subtitle(&item);
+    let cover: AnyElement = if item.id == DOWNLOADS_ID {
+        div()
+            .size(px(44.))
+            .flex_none()
+            .rounded(px(8.))
+            .bg(theme.window_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(IconName::FolderDown, 20.0, theme.accent_text))
+            .into_any_element()
+    } else if let Some(url) = item.thumb.as_deref().filter(|url| !url.is_empty()) {
+        cover_art(&core.cover, url, "", 44.0, 8.0, theme.window_bg, theme.dim_fg)
+    } else {
+        div()
+            .size(px(44.))
+            .flex_none()
+            .rounded(px(8.))
+            .bg(theme.window_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(placeholder_icon(&item), 20.0, theme.dim_fg))
+            .into_any_element()
+    };
+
+    let title_row = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if playing { theme.playing_fg } else { theme.fg })
+                .truncate()
+                .child(title),
+        )
+        .when(item.explicit, |this| this.child(explicit_badge(theme)))
+        .when(downloaded, |this| this.child(icon(IconName::FolderDown, 14.0, theme.accent_text)));
+
+    let hover_bg = theme.card_hover;
+    let row_bg = if playing { theme.playing_bg } else { theme.card_bg };
+    let page_click = page.clone();
+    let item_click = item.clone();
+    let page_menu = page;
+    let item_menu = item.clone();
+    let core_menu = core;
+    let root_menu = root;
+    let base = div()
+        .id(SharedString::from(format!("library-row-{section_key}-{}", item.id)))
+        .h_flex()
+        .gap_3()
+        .w_full()
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(ROW_RADIUS))
+        .border_1()
+        .border_color(if playing { theme.accent } else { gpui_kit::transparent_black() })
+        .bg(row_bg)
+        .hover(move |style| style.bg(hover_bg))
+        .child(cover)
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(title_row)
+                .when(!subtitle.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.))
+                            .text_color(theme.dim_fg)
+                            .truncate()
+                            .child(subtitle),
+                    )
+                }),
+        );
+
+    if available {
+        base.cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let item = item_click.clone();
+                let _ = page_click.update(cx, |this, cx| this.activate(&item, cx));
+            })
+            .context_menu(move |menu, _, _| {
+                build_library_menu(menu, page_menu.clone(), core_menu.clone(), root_menu.clone(), item_menu.clone())
+            })
+            .into_any_element()
+    } else {
+        base.opacity(0.4).into_any_element()
+    }
+}
+
+fn build_library_menu(
+    mut menu: PopupMenu,
+    page: Entity<LibraryPage>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    item: MediaItem,
+) -> PopupMenu {
+    if item.to_track().is_some() {
+        return build_playable_menu(menu, page, core, root, item);
+    }
+
+    let online = core.online.is_online();
+    let is_artist = item.kind == ItemKind::Artist;
+    let on_device = is_on_device_item(&item);
+
+    if !is_artist && (online || on_device) && !item.id.is_empty() {
+        for (label, mode) in [
+            (tr!("Play"), CollectionMode::Play),
+            (tr!("Play Next"), CollectionMode::Next),
+            (tr!("Add to Queue"), CollectionMode::Queue),
+        ] {
+            let page_cb = page.clone();
+            let item_cb = item.clone();
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                let item = item_cb.clone();
+                let _ = page_cb.update(cx, |this, cx| this.start_collection(item, mode, cx));
+            }));
+        }
+    }
+
+    if !is_artist && !item.id.is_empty() && core.downloads.downloaded_count() > 0 {
+        let item_cb = item.clone();
+        let core_cb = core.clone();
+        let root_cb = root.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Remove All Downloads")).on_click(move |_, window, cx| {
+            request_remove_collection_downloads(item_cb.clone(), core_cb.clone(), root_cb.clone(), window, cx);
+        }));
+    }
+
+    if !is_artist && online && !on_device && !item.id.is_empty() {
+        let page_cb = page.clone();
+        let item_cb = item.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Download All")).on_click(move |_, _, cx| {
+            let item = item_cb.clone();
+            let _ = page_cb.update(cx, |this, cx| this.start_download_collection(item, cx));
+        }));
+    }
+
+    let open_label = if item.id == DOWNLOADS_ID {
+        tr!("Open Downloads")
+    } else {
+        match item.kind {
+            ItemKind::Album => tr!("Open Album"),
+            ItemKind::Playlist => tr!("Open Playlist"),
+            _ => tr!("Go to Artist"),
+        }
+    };
+    let root_open = root.clone();
+    let item_open = item.clone();
+    menu = menu.item(PopupMenuItem::new(open_label).on_click(move |_, _, cx| {
+        let item = item_open.clone();
+        let root = root_open.clone();
+        if item.id == DOWNLOADS_ID {
+            root.update(cx, |root, cx| root.open_downloads(cx));
+            return;
+        }
+        match item.kind {
+            ItemKind::Album => {
+                let (id, title, thumb) = (item.id.clone(), item.title.clone(), item.thumb.clone());
+                root.update(cx, |root, cx| root.open_playlist(id, title, thumb, true, cx));
+            }
+            ItemKind::Playlist => {
+                let (id, title, thumb) = (item.id.clone(), item.title.clone(), item.thumb.clone());
+                root.update(cx, |root, cx| root.open_playlist(id, title, thumb, false, cx));
+            }
+            ItemKind::Artist if is_upload_artist(&item) => {
+                let (id, title) = (item.id.clone(), item.title.clone());
+                root.update(cx, |root, cx| root.open_upload_artist(id, title, cx));
+            }
+            ItemKind::Artist => {
+                let (id, title) = (item.id.clone(), item.title.clone());
+                root.update(cx, |root, cx| root.open_artist(Some(id), title, cx));
+            }
+            _ => {}
+        }
+    }));
+
+    if !is_artist {
+        if let Some(artist) = item.artists.iter().find(|artist| artist.id.is_some()) {
+            let root_cb = root.clone();
+            let id = artist.id.clone().unwrap_or_default();
+            let name = artist.name.clone();
+            menu = menu.item(PopupMenuItem::new(tr!("Go to Artist")).on_click(move |_, _, cx| {
+                root_cb.update(cx, |root, cx| root.open_artist(Some(id.clone()), name.clone(), cx));
+            }));
+        }
+    }
+
+    if online && !on_device && !item.id.is_empty() {
+        let page_cb = page.clone();
+        let item_cb = item.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Start Radio")).on_click(move |_, _, cx| {
+            let item = item_cb.clone();
+            let _ = page_cb.update(cx, |this, cx| {
+                if is_artist {
+                    this.start_artist_radio(item, cx)
+                } else {
+                    this.start_collection_radio(item, cx)
+                }
+            });
+        }));
+    }
+
+    if !on_device {
+        let url = match item.kind {
+            ItemKind::Playlist => format!("https://music.youtube.com/playlist?list={}", item.id),
+            ItemKind::Album => format!("https://music.youtube.com/browse/{}", item.id),
+            _ => format!("https://music.youtube.com/channel/{}", item.id),
+        };
+        let root_cb = root.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Copy Link")).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            root_cb.update(cx, |root, cx| root.toast(tr!("Link copied"), cx));
+        }));
+    }
+
+    let mut extras: Vec<PopupMenuItem> = Vec::new();
+    let signed_in = core.net.client().is_authenticated();
+    let is_local_id = crate::local_library::is_local(&item.id);
+
+    if item.kind == ItemKind::Playlist && is_local_id && item.id != crate::local_library::LIKED_ID {
+        let page_cb = page.clone();
+        let core_cb = core.clone();
+        let root_cb = root.clone();
+        let id = item.id.clone();
+        let title = item.title.clone();
+        extras.push(PopupMenuItem::new(tr!("Delete Playlist")).danger().on_click(move |_, window, cx| {
+            let id = id.clone();
+            let title = title.clone();
+            let body = tr!(
+                "Are you sure you want to delete \"{title}\"?\nThis action cannot be undone.",
+                title = title
+            );
+            let heading = tr!("Delete Playlist?");
+            let ok = tr!("Delete");
+            let page2 = page_cb.clone();
+            let core2 = core_cb.clone();
+            let root2 = root_cb.clone();
+            crate::ui::account_dialogs::confirm(window, cx, &heading, &body, &ok, true, move |_window, cx| {
+                core2.local.delete(&id);
+                root2.update(cx, |root, cx| root.toast(tr!("Playlist deleted"), cx));
+                let _ = page2.update(cx, |this, cx| this.refresh_local(cx));
+            });
+        }));
+    } else if !signed_in {
+        if item.kind != ItemKind::Artist && core.local.is_saved(&item.id) {
+            let item_cb = item.clone();
+            let core_cb = core.clone();
+            let root_cb = root.clone();
+            let page_cb = page.clone();
+            extras.push(PopupMenuItem::new(tr!("Remove from Library")).danger().on_click(move |_, _, cx| {
+                let item = item_cb.clone();
+                core_cb.local.set_saved(&item, false);
+                root_cb.update(cx, |root, cx| root.toast(tr!("Removed from library"), cx));
+                let _ = page_cb.update(cx, |this, cx| this.refresh_local(cx));
+            }));
+        }
+        if item.kind == ItemKind::Artist && core.local.is_subscribed(&item.id) {
+            let item_cb = item.clone();
+            let core_cb = core.clone();
+            let page_cb = page.clone();
+            extras.push(PopupMenuItem::new(tr!("Unsubscribe")).danger().on_click(move |_, _, cx| {
+                core_cb.local.set_subscribed(&item_cb, false);
+                let _ = page_cb.update(cx, |this, cx| this.refresh_local(cx));
+            }));
+        }
+    } else if is_upload_album(&item) {
+        let page_cb = page.clone();
+        let id = item.id.clone();
+        let title = item.title.clone();
+        extras.push(PopupMenuItem::new(tr!("Delete Album")).danger().on_click(move |_, window, cx| {
+            let id = id.clone();
+            let title = title.clone();
+            let body = tr!(
+                "Are you sure you want to delete \"{title}\"?\nThis cannot be undone.",
+                title = title
+            );
+            let heading = tr!("Delete Upload?");
+            let ok = tr!("Delete");
+            let page2 = page_cb.clone();
+            let id2 = id.clone();
+            crate::ui::account_dialogs::confirm(window, cx, &heading, &body, &ok, true, move |_window, cx| {
+                let id_call = id2.clone();
+                let _ = page2.update(cx, |this, cx| this.delete_upload_entity(id_call, cx));
+            });
+        }));
+    } else if item.kind == ItemKind::Playlist && item.id != DOWNLOADS_ID {
+        if owns_playlist(account_name(&core).as_deref(), &item) {
+            let page_cb = page.clone();
+            let id = item.id.clone();
+            let title = item.title.clone();
+            extras.push(PopupMenuItem::new(tr!("Delete Playlist")).danger().on_click(move |_, window, cx| {
+                let id = id.clone();
+                let title = title.clone();
+                let body = tr!(
+                    "Are you sure you want to delete \"{title}\"?\nThis action cannot be undone.",
+                    title = title
+                );
+                let heading = tr!("Delete Playlist?");
+                let ok = tr!("Delete");
+                let page2 = page_cb.clone();
+                let id2 = id.clone();
+                crate::ui::account_dialogs::confirm(window, cx, &heading, &body, &ok, true, move |_window, cx| {
+                    let id_call = id2.clone();
+                    let _ = page2.update(cx, |this, cx| this.delete_remote_playlist(id_call, cx));
+                });
+            }));
+        } else {
+            let page_cb = page.clone();
+            let item_cb = item.clone();
+            extras.push(PopupMenuItem::new(tr!("Remove from Library")).danger().on_click(move |_, _, cx| {
+                let item = item_cb.clone();
+                let _ = page_cb.update(cx, |this, cx| this.remove_remote_playlist(item, cx));
+            }));
+        }
+    } else if item.kind == ItemKind::Artist {
+        let page_cb = page.clone();
+        let item_cb = item.clone();
+        extras.push(PopupMenuItem::new(tr!("Unsubscribe")).danger().on_click(move |_, _, cx| {
+            let item = item_cb.clone();
+            let _ = page_cb.update(cx, |this, cx| this.unsubscribe_remote_artist(item, cx));
+        }));
+    }
+
+    if !extras.is_empty() {
+        menu = menu.separator();
+        for extra in extras {
+            menu = menu.item(extra);
+        }
+    }
+    menu
+}
+
+fn build_playable_menu(
+    mut menu: PopupMenu,
+    _page: Entity<LibraryPage>,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    item: MediaItem,
+) -> PopupMenu {
+    let Some(track) = item.to_track() else {
+        return menu;
+    };
+    let online = core.online.is_online();
+    let vid = track.video_id.0.clone();
+
+    let core_play = core.clone();
+    let item_play = item.clone();
+    let track_play = track.clone();
+    menu = menu.item(PopupMenuItem::new(tr!("Play")).on_click(move |_, _, _| {
+        let source = QueueSource::new(item_play.id.clone(), item_play.title.clone());
+        core_play.player.play_tracks(vec![track_play.clone()], 0, false, Some(source), false);
+    }));
+
+    let core_next = core.clone();
+    let track_next = track.clone();
+    let root_next = root.clone();
+    menu = menu.item(PopupMenuItem::new(tr!("Play Next")).on_click(move |_, _, cx| {
+        core_next.player.add_to_queue(vec![track_next.clone()], true);
+        root_next.update(cx, |root, cx| root.toast(tr!("Playing next"), cx));
+    }));
+
+    let core_queue = core.clone();
+    let track_queue = track.clone();
+    let root_queue = root.clone();
+    menu = menu.item(PopupMenuItem::new(tr!("Add to Queue")).on_click(move |_, _, cx| {
+        core_queue.player.add_to_queue(vec![track_queue.clone()], false);
+        root_queue.update(cx, |root, cx| root.toast(tr!("Added to queue"), cx));
+    }));
+
+    if let Some(artist) = track.artists.iter().find(|artist| artist.id.is_some()) {
+        let root_cb = root.clone();
+        let id = artist.id.clone().unwrap_or_default();
+        let name = artist.name.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Go to Artist")).on_click(move |_, _, cx| {
+            root_cb.update(cx, |root, cx| root.open_artist(Some(id.clone()), name.clone(), cx));
+        }));
+    }
+    if let Some(album) = track.album.as_ref().filter(|album| album.id.is_some()) {
+        let root_cb = root.clone();
+        let id = album.id.clone().unwrap_or_default();
+        let name = album.name.clone();
+        let thumb = track.thumb.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Go to Album")).on_click(move |_, _, cx| {
+            root_cb.update(cx, |root, cx| root.open_playlist(id.clone(), name.clone(), thumb.clone(), true, cx));
+        }));
+    }
+
+    if online && !vid.is_empty() {
+        let core_cb = core.clone();
+        let root_cb = root.clone();
+        let title = track.title.clone();
+        let vid_cb = vid.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Start Radio")).on_click(move |_, _, cx| {
+            core_cb.player.start_radio(Some(vid_cb.clone()), None, &title);
+            root_cb.update(cx, |root, cx| root.toast(tr!("Starting radio..."), cx));
+        }));
+    }
+
+    let core_playlist = core.clone();
+    let root_playlist = root.clone();
+    let tracks_playlist = vec![track.clone()];
+    menu = menu.item(PopupMenuItem::new(tr!("Add to Playlist…")).on_click(move |_, window, cx| {
+        crate::ui::playlist_dialogs::open_add_to_playlist(
+            core_playlist.clone(),
+            root_playlist.clone(),
+            tracks_playlist.clone(),
+            window,
+            cx,
+        );
+    }));
+
+    if !vid.is_empty() {
+        if core.downloads.is_downloaded(&vid) {
+            let core_cb = core.clone();
+            let root_cb = root.clone();
+            let vid_cb = vid.clone();
+            menu = menu.item(PopupMenuItem::new(tr!("Remove Download")).on_click(move |_, _, cx| {
+                core_cb.downloads.delete(&vid_cb);
+                root_cb.update(cx, |root, cx| root.toast(tr!("Download removed"), cx));
+            }));
+        } else if online {
+            let core_cb = core.clone();
+            let root_cb = root.clone();
+            let track_cb = track.clone();
+            let id = item.id.clone();
+            menu = menu.item(PopupMenuItem::new(tr!("Download")).on_click(move |_, _, cx| {
+                core_cb.downloads.queue_tracks(vec![track_cb.clone()], "", &id);
+                root_cb.update(cx, |root, cx| root.toast(tr!("Downloading..."), cx));
+            }));
+        }
+
+        let root_cb = root.clone();
+        let vid_link = vid.clone();
+        menu = menu.item(PopupMenuItem::new(tr!("Copy Link")).on_click(move |_, _, cx| {
+            let url = format!("https://music.youtube.com/watch?v={}", crate::net::twins::preferred_id(&vid_link));
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            root_cb.update(cx, |root, cx| root.toast(tr!("Link copied"), cx));
+        }));
+    }
+
+    menu
+}
+
+fn request_remove_collection_downloads(
+    item: MediaItem,
+    core: CoreRef,
+    root: Entity<AppRoot>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cached = if is_on_device_item(&item) {
+        Some(device_tracks(&core, &item))
+    } else {
+        core.net
+            .caches()
+            .disk()
+            .get(&item.id)
+            .map(|cached| cached.tracks)
+            .filter(|tracks| !tracks.is_empty())
+    };
+    if let Some(tracks) = cached {
+        confirm_remove_downloads(window, cx, &core, &root, &tracks);
+        return;
+    }
+    if !core.online.is_online() {
+        root.update(cx, |root, cx| root.toast(tr!("Nothing here is downloaded"), cx));
+        return;
+    }
+    root.update(cx, |root, cx| root.toast(tr!("Loading..."), cx));
+    let api: Arc<dyn Browse> = core.net.client().api();
+    let wanted = item.clone();
+    let handle = core.net.spawn(async move { collection_tracks(&*api, &wanted).await.0 });
+    let core_cb = core.clone();
+    let root_cb = root.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let tracks = handle.await.unwrap_or_default();
+            cx.update(|window, cx| {
+                confirm_remove_downloads(window, cx, &core_cb, &root_cb, &tracks);
+            })
+            .ok();
+        })
+        .detach();
+}
+
+fn confirm_remove_downloads(
+    window: &mut Window,
+    cx: &mut App,
+    core: &CoreRef,
+    root: &Entity<AppRoot>,
+    tracks: &[Track],
+) {
+    let ids: Vec<String> = tracks
+        .iter()
+        .map(|track| track.video_id.0.clone())
+        .filter(|id| core.downloads.is_downloaded(id))
+        .collect();
+    if ids.is_empty() {
+        root.update(cx, |root, cx| root.toast(tr!("Nothing here is downloaded"), cx));
+        return;
+    }
+    let count = ids.len();
+    let title = trn!("Remove {n} Download?", "Remove {n} Downloads?", count);
+    let body = tr!("The files are deleted from this device. The songs stay in your library and playlists.");
+    let ok = tr!("Remove");
+    let core_cb = core.clone();
+    let root_cb = root.clone();
+    crate::ui::account_dialogs::confirm(window, cx, &title, &body, &ok, true, move |_window, cx| {
+        for id in &ids {
+            core_cb.downloads.delete(id);
+        }
+        root_cb.update(cx, |root, cx| {
+            root.toast(trn!("Removed {n} download", "Removed {n} downloads", count), cx);
+        });
     });
 }
 
-/// A signed-out app must not show the last account's library.
-fn forget_library(paths: &crate::paths::Paths) {
-    let _ = std::fs::remove_file(library_file(paths));
-}
-
-fn downloads_entry() -> MediaItem {
-    MediaItem { kind: ItemKind::Playlist, id: DOWNLOADS_ID.to_owned(), title: tr!("Downloads"), description: Some(tr!("Downloaded songs")), ..MediaItem::default() }
-}
-
-/// The account's playlists with what lives on this device: YouTube's likes
-/// list stays first when there is one, then Downloads, then the local likes
-/// and playlists, then the rest.
-fn with_local_items(ctx: &UiContext, remote: Vec<MediaItem>) -> Vec<MediaItem> {
-    let mut items = remote;
-    let head = items.len().min(1);
-    let mut local = vec![downloads_entry()];
-    // Not "authenticated": offline the session cannot be verified, and the
-    // empty local list showed up beside YouTube's own Liked Music.
-    let signed_out = matches!(ctx.net.client().auth_state(), crate::net::ytmusic::AuthState::Anonymous);
-    for item in ctx.local.items() {
-        // Signed in, YouTube's own likes list is the one that matters. An empty local one stays out of the way.
-        if item.id == crate::local_library::LIKED_ID && !signed_out && ctx.local.liked().is_empty() {
-            continue;
-        }
-        local.push(item);
-    }
-    // YouTube playlists saved without an account, after the ones made here.
-    if !ctx.net.client().is_authenticated() {
-        local.extend(ctx.local.saved_items().into_iter().filter(|item| item.kind == ItemKind::Playlist));
-    }
-    items.splice(head..head, local);
-    items
-}
-
-/// YouTube albums saved without an account. Signed in, the account's library is the one shown.
-fn saved_albums(ctx: &UiContext) -> Vec<MediaItem> {
-    ctx.local.saved_items().into_iter().filter(|item| item.kind == ItemKind::Album).collect()
-}
-
-/// Subtitle and icons for a grid card, following _rebuild_*_grid.
-fn card_style(item: &MediaItem) -> (String, &'static str, Option<&'static str>) {
-    match item.kind {
-        ItemKind::Playlist if item.id == DOWNLOADS_ID => (item.description.clone().unwrap_or_default(), "audio-x-generic-symbolic", Some("folder-download-symbolic")),
-        // An empty playlist on this device has no art yet. It gets the tile Downloads wears.
-        ItemKind::Playlist if crate::local_library::is_local(&item.id) && item.thumb.is_none() => (item.description.clone().unwrap_or_default(), "folder-music-symbolic", Some("audio-x-generic-symbolic")),
-        ItemKind::Playlist if item.id.len() == 2 || crate::local_library::is_local(&item.id) => (crate::i18n::youtube(item.description.as_deref().unwrap_or_default()), "folder-music-symbolic", None),
-        ItemKind::Playlist => (item.count.as_deref().map(songs_text).unwrap_or_default(), "folder-music-symbolic", None),
-        ItemKind::Album => (album_subtitle(item), "media-optical-symbolic", None),
-        ItemKind::Artist => (artist_subtitle(item), "avatar-default-symbolic", None),
-        _ => (item.detail(), "folder-music-symbolic", None),
-    }
-}
-
-/// "Artist • Album • 2024", as update_albums built it.
-fn album_subtitle(item: &MediaItem) -> String {
-    let mut parts = Vec::new();
-    let artists = item.artists_text();
-    if !artists.is_empty() {
-        parts.push(artists);
-    }
-    parts.push(item.item_type.clone().unwrap_or_else(|| "Album".to_owned()));
-    if let Some(year) = &item.year {
-        parts.push(year.clone());
-    }
-    parts.join(" • ")
-}
-
-/// "12 songs" for a playlist's count. YouTube sends the count as text, and one with a separator in it stays as sent.
-fn songs_text(count: &str) -> String {
-    match count.parse::<u64>() {
-        Ok(n) => trn!("{n} song", "{n} songs", n),
-        // Translators: {count} is a number YouTube sends as text, like 1,204
-        Err(_) => tr!("{count} songs", count),
-    }
-}
-
-/// "12M" or "1,204": a number with at most a magnitude letter, no unit of its own.
-fn is_bare_count(text: &str) -> bool {
-    let text = text.trim();
-    let digits = text.trim_end_matches(['K', 'M', 'B', 'k', 'm', 'b']).trim_end();
-    !digits.is_empty() && text.len() - digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
-}
-
-fn artist_subtitle(item: &MediaItem) -> String {
-    match &item.subscribers {
-        // A bare count is subscribers. An uploaded artist says "5 songs", which already names its unit.
-        // Translators: {count} is a short number YouTube sends, like 1.2M
-        Some(s) if is_bare_count(s) => tr!("{count} subscribers", count = s),
-        Some(s) => crate::i18n::youtube(s),
-        None => String::new(),
-    }
-}
-
-/// List-mode row: thumbnail (or the download icon), title, subtitle.
-fn list_row(ctx: &Rc<UiContext>, item: &MediaItem) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::builder().activatable(true).build();
-    let inner = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).css_classes(["song-row"]).build();
-    row.set_child(Some(&inner));
-
-    if item.id == DOWNLOADS_ID {
-        let icon_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["song-download-icon", "song-img"]).vexpand(false).build();
-        icon_box.append(&gtk::Image::builder().icon_name("folder-download-symbolic").halign(gtk::Align::Center).valign(gtk::Align::Center).vexpand(true).build());
-        inner.append(&icon_box);
+async fn collection_tracks(api: &dyn Browse, item: &MediaItem) -> (Vec<Track>, Option<String>) {
+    let fetched = if item.kind == ItemKind::Album && is_upload_album(item) {
+        crate::net::playlists::get_upload_album(api, &item.id).await
+    } else if item.kind == ItemKind::Album && item.id.starts_with("MPRE") {
+        crate::net::playlists::get_album(api, &item.id).await
     } else {
-        let cover = CoverImage::in_context(ctx, 56);
-        cover.widget().add_css_class("song-img");
-        match &item.thumb {
-            Some(url) => cover.load(url),
-            None => cover.set_placeholder(match item.kind {
-                ItemKind::Album => "media-optical-symbolic",
-                ItemKind::Artist => "avatar-default-symbolic",
-                _ => "folder-music-symbolic",
-            }),
-        }
-        inner.append(cover.widget());
-        unsafe { row.set_data("cover", cover) };
-    }
-
-    let subtitle = match item.kind {
-        ItemKind::Playlist if item.id.len() == 2 => {
-            let mut text = tr!("Automatic Playlist");
-            if let Some(count) = &item.count {
-                text.push_str(&format!(" • {}", songs_text(count)));
+        crate::net::playlists::get_playlist(api, item.playlist_id.as_deref().unwrap_or(&item.id), None).await
+    };
+    match fetched {
+        Ok(mut details) => {
+            if item.kind == ItemKind::Album {
+                let cover = details.thumbnails.last().cloned().or_else(|| item.thumb.clone());
+                for track in details.tracks.iter_mut().filter(|track| track.thumb.is_none()) {
+                    track.thumb = cover.clone();
+                }
             }
-            text
+            (details.tracks, details.audio_playlist_id)
         }
-        ItemKind::Playlist => item.count.as_deref().map(songs_text).unwrap_or_default(),
-        ItemKind::Album => album_subtitle(item),
-        ItemKind::Artist => artist_subtitle(item),
-        _ => item.detail(),
-    };
-    let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).valign(gtk::Align::Center).hexpand(true).build();
-    text.append(&gtk::Label::builder().label(item.shown_title()).halign(gtk::Align::Start).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).lines(1).width_chars(1).build());
-    let subtitle_label = gtk::Label::builder().label(&subtitle).halign(gtk::Align::Start).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).lines(1).width_chars(1).css_classes(["dim-label", "caption"]).visible(!subtitle.is_empty()).build();
-    text.append(&subtitle_label);
-    inner.append(&text);
-    row
-}
-
-fn overlay_loader(text: &str) -> gtk::Box {
-    let wrap = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).vexpand(true).valign(gtk::Align::Center).halign(gtk::Align::Center).visible(false).build();
-    let spinner = adw::Spinner::new();
-    spinner.set_size_request(48, 48);
-    wrap.append(&spinner);
-    wrap.append(&gtk::Label::builder().label(text).css_classes(["caption"]).build());
-    wrap
-}
-
-/// Live, or greyed out and inert while offline.
-fn set_available(widget: &gtk::Widget, available: bool) {
-    widget.set_sensitive(available);
-    widget.set_opacity(if available { 1.0 } else { 0.4 });
-}
-
-fn list_rows(list: &gtk::ListBox) -> Vec<gtk::ListBoxRow> {
-    let mut rows = Vec::new();
-    let mut child = list.first_child();
-    while let Some(c) = child {
-        child = c.next_sibling();
-        if let Ok(row) = c.downcast::<gtk::ListBoxRow>() {
-            rows.push(row);
+        Err(err) => {
+            tracing::warn!(%err, id = %item.id, "loading the collection failed");
+            (Vec::new(), None)
         }
     }
-    rows
 }
 
-/// A library card's menu, with the entries only the library offers: a
-/// playlist of your own can be deleted, one you saved can be dropped again.
-fn attach_playlist_menu(ctx: &Rc<UiContext>, widget: &impl IsA<gtk::Widget>, item: MediaItem) {
-    let is_playlist = item.kind == ItemKind::Playlist && item.id != DOWNLOADS_ID;
-    // An album saved without an account can be dropped again too.
-    let saved_here = !ctx.net.client().is_authenticated() && ctx.local.is_saved(&item.id);
-    if !is_playlist && !is_upload_album(&item) && !saved_here {
-        attach_item_menu(ctx, widget, item);
-        return;
+fn is_on_device_item(item: &MediaItem) -> bool {
+    item.kind == ItemKind::Playlist && (crate::local_library::is_local(&item.id) || item.id == DOWNLOADS_ID)
+}
+
+fn device_tracks(core: &CoreRef, item: &MediaItem) -> Vec<Track> {
+    if item.id == DOWNLOADS_ID {
+        return core.downloads.all().into_iter().map(|entry| entry.track()).collect();
     }
-    let open = {
-        let ctx = ctx.clone();
-        let widget = widget.clone().upcast::<gtk::Widget>();
-        Rc::new(move |x: f64, y: f64| {
-            // Built at each open: signing in or out changes what is offered.
-            let extras = playlist_extras(&ctx, &widget, &item);
-            crate::ui::context_menu::show_item_menu_with(&widget, x, y, &item, &ctx, extras);
-        })
-    };
-    let right = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
-    let o = open.clone();
-    right.connect_released(move |_, _, x, y| o(x, y));
-    widget.add_controller(right);
-    let long = gtk::GestureLongPress::new();
-    long.connect_pressed(move |_, x, y| open(x, y));
-    widget.add_controller(long);
+    core.local.details(&item.id).map(|details| details.tracks).unwrap_or_default()
 }
 
-/// An album that lives in the uploaded library rather than on YouTube Music.
+fn seed_playlist(playlist_id: &str) -> String {
+    if playlist_id.starts_with("RD") {
+        playlist_id.to_owned()
+    } else {
+        format!("RDAMPL{playlist_id}")
+    }
+}
+
 fn is_upload_album(item: &MediaItem) -> bool {
     item.kind == ItemKind::Album && item.id.starts_with("FEmusic_library_privately_owned_release")
 }
 
-fn playlist_extras(ctx: &Rc<UiContext>, anchor: &gtk::Widget, item: &MediaItem) -> Vec<MenuAction> {
-    let (id, title) = (item.id.clone(), item.title.clone());
-    if crate::local_library::is_local(&id) {
-        if id == crate::local_library::LIKED_ID {
-            return Vec::new();
-        }
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        return vec![MenuAction::new(&tr!("Delete Playlist"), context_menu::Section::Remove, move || confirm_delete(&ctx, &anchor, &id, &title))];
-    }
-    if !ctx.net.client().is_authenticated() {
-        if item.kind != ItemKind::Artist && ctx.local.is_saved(&id) {
-            let (ctx, anchor, item) = (ctx.clone(), anchor.clone(), item.clone());
-            return vec![MenuAction::new(&tr!("Remove from Library"), context_menu::Section::Remove, move || {
-                ctx.local.set_saved(&item, false);
-                toast(&anchor, &tr!("Removed from library"));
-                ctx.nav.refresh_library();
-            })];
-        }
-        if item.kind == ItemKind::Artist && ctx.local.is_subscribed(&id) {
-            let ctx = ctx.clone();
-            return vec![MenuAction::new(&tr!("Unsubscribe"), context_menu::Section::Remove, move || {
-                ctx.local.set_subscribed(&MediaItem { kind: ItemKind::Artist, id: id.clone(), title: title.clone(), ..MediaItem::default() }, false);
-                ctx.nav.refresh_library();
-            })];
-        }
-        return Vec::new();
-    }
-    if is_upload_album(item) {
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        return vec![MenuAction::new(&tr!("Delete Album"), context_menu::Section::Remove, move || confirm_delete_upload(&ctx, &anchor, &id, &title))];
-    }
-    if owns_playlist(account_name(ctx).as_deref(), item) {
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        return vec![MenuAction::new(&tr!("Delete Playlist"), context_menu::Section::Remove, move || confirm_delete(&ctx, &anchor, &id, &title))];
-    }
-    let (ctx, anchor) = (ctx.clone(), anchor.clone());
-    vec![MenuAction::new(&tr!("Remove from Library"), context_menu::Section::Remove, move || {
-        let api = ctx.net.client().api();
-        let pid = id.clone();
-        let handle = ctx.net.spawn(async move { crate::net::playlists::rate_playlist(&api, &pid, LikeStatus::Indifferent).await });
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        glib::spawn_future_local(async move {
-            match handle.await {
-                Ok(Ok(())) => {
-                    ctx.net.caches().clear_library_ids();
-                    toast(&anchor, &tr!("Removed from library"));
-                    ctx.nav.refresh_library();
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "remove from library failed");
-                    toast(&anchor, &tr!("Failed to remove"));
-                }
-                Err(_) => {}
-            }
-        });
-    })]
+fn is_upload_artist(item: &MediaItem) -> bool {
+    item.kind == ItemKind::Artist && item.id.starts_with("FEmusic_library_privately_owned_artist")
 }
 
-/// Port of is_own_playlist read from a library card: the system lists are
-/// never owned, and otherwise the card's author is the account holder.
+fn account_name(core: &CoreRef) -> Option<String> {
+    match core.net.client().auth_state() {
+        AuthState::Authenticated(info) => Some(info.name),
+        _ => None,
+    }
+}
+
 fn owns_playlist(account: Option<&str>, item: &MediaItem) -> bool {
-    let Some(account) = account.filter(|name| !name.is_empty()) else { return false };
+    let Some(account) = account.filter(|name| !name.is_empty()) else {
+        return false;
+    };
     if ["LM", "SE", "SS", "VLLM"].contains(&item.id.as_str()) {
         return false;
     }
@@ -1046,168 +1820,205 @@ fn owns_playlist(account: Option<&str>, item: &MediaItem) -> bool {
     }
 }
 
-/// The signed in account's name, which is what a card's author is compared to.
-fn account_name(ctx: &Rc<UiContext>) -> Option<String> {
-    match ctx.net.client().auth_state() {
-        crate::net::ytmusic::AuthState::Authenticated(info) => Some(info.name),
-        _ => None,
-    }
+fn library_file(paths: &crate::paths::Paths) -> PathBuf {
+    paths.data_dir.join("library_cache.json")
 }
 
-/// Port of _confirm_delete_upload: an uploaded album and its songs, gone.
-fn confirm_delete_upload(ctx: &Rc<UiContext>, anchor: &gtk::Widget, entity_id: &str, title: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading(tr!("Delete Upload?"))
-        .body(tr!("Are you sure you want to delete \"{title}\"?\nThis cannot be undone.", title))
-        .build();
-    dialog.add_response("cancel", &tr!("Cancel"));
-    dialog.add_response("delete", &tr!("Delete"));
-    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    let parent = anchor.clone();
-    let (ctx, anchor, id) = (ctx.clone(), anchor.clone(), entity_id.to_owned());
-    dialog.connect_response(None, move |_, response| {
-        if response != "delete" {
-            return;
-        }
-        let api = ctx.net.client().api();
-        let entity = id.clone();
-        let handle = ctx.net.spawn(async move { crate::net::uploads::delete_entity(&api, &entity).await });
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        glib::spawn_future_local(async move {
-            match handle.await {
-                Ok(Ok(())) => {
-                    toast(&anchor, &tr!("Upload deleted"));
-                    ctx.nav.refresh_library();
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "delete upload failed");
-                    toast(&anchor, &tr!("Failed to delete the upload"));
-                }
-                Err(_) => {}
+fn read_library(paths: &crate::paths::Paths) -> SavedLibrary {
+    std::fs::read(library_file(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_library(paths: &crate::paths::Paths, library: SavedLibrary) {
+    let path = library_file(paths);
+    std::thread::spawn(move || match serde_json::to_vec(&library) {
+        Ok(bytes) => {
+            if let Err(err) = std::fs::write(&path, bytes) {
+                tracing::debug!(%err, "library cache not saved");
             }
-        });
+        }
+        Err(err) => tracing::debug!(%err, "library cache not encoded"),
     });
-    dialog.present(Some(&parent));
 }
 
-/// Port of _confirm_delete_playlist, the same wording the playlist page uses.
-fn confirm_delete(ctx: &Rc<UiContext>, anchor: &gtk::Widget, playlist_id: &str, title: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading(tr!("Delete Playlist?"))
-        .body(tr!("Are you sure you want to delete \"{title}\"?\nThis action cannot be undone.", title))
-        .build();
-    dialog.add_response("cancel", &tr!("Cancel"));
-    dialog.add_response("delete", &tr!("Delete"));
-    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-    dialog.set_default_response(Some("cancel"));
-    dialog.set_close_response("cancel");
-    let parent = anchor.clone();
-    let (ctx, anchor, id) = (ctx.clone(), anchor.clone(), playlist_id.to_owned());
-    dialog.connect_response(None, move |_, response| {
-        if response != "delete" {
-            return;
+fn forget_library(paths: &crate::paths::Paths) {
+    let _ = std::fs::remove_file(library_file(paths));
+}
+
+fn downloads_entry() -> MediaItem {
+    MediaItem {
+        kind: ItemKind::Playlist,
+        id: DOWNLOADS_ID.to_owned(),
+        title: tr!("Downloads"),
+        description: Some(tr!("Downloaded songs")),
+        ..MediaItem::default()
+    }
+}
+
+fn with_local_items(core: &CoreRef, remote: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut items = remote;
+    let signed_out = matches!(core.net.client().auth_state(), AuthState::Anonymous);
+    let mut local_items = core.local.items();
+    if !signed_out && core.local.liked().is_empty() {
+        local_items.retain(|item| item.id != crate::local_library::LIKED_ID);
+    }
+    if !core.net.client().is_authenticated() {
+        local_items.extend(
+            core.local
+                .saved_items()
+                .into_iter()
+                .filter(|item| item.kind == ItemKind::Playlist),
+        );
+    }
+
+    let mut out = Vec::new();
+    if !items.is_empty() {
+        out.push(items.remove(0));
+    } else if !local_items.is_empty() {
+        out.push(local_items.remove(0));
+    }
+    out.push(downloads_entry());
+    out.extend(local_items);
+    out.extend(items);
+    out
+}
+
+fn saved_albums(core: &CoreRef) -> Vec<MediaItem> {
+    core.local
+        .saved_items()
+        .into_iter()
+        .filter(|item| item.kind == ItemKind::Album)
+        .collect()
+}
+
+fn visible_items(items: &[MediaItem], sort: u32, query: &str) -> Vec<MediaItem> {
+    let mut indexed: Vec<(usize, &MediaItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches_query(item, query))
+        .collect();
+    indexed.sort_by(|(left_index, left), (right_index, right)| {
+        compare_rows(sort, left, *left_index as u32, right, *right_index as u32)
+    });
+    indexed.into_iter().map(|(_, item)| item.clone()).collect()
+}
+
+fn compare_rows(sort: u32, a: &MediaItem, a_pos: u32, b: &MediaItem, b_pos: u32) -> Ordering {
+    let pinned_a = PINNED.contains(&a.id.as_str());
+    let pinned_b = PINNED.contains(&b.id.as_str());
+    let title_a = a.title.to_lowercase();
+    let title_b = b.title.to_lowercase();
+    let order = match sort {
+        1 => b_pos.cmp(&a_pos),
+        2 => title_a.cmp(&title_b),
+        3 => title_b.cmp(&title_a),
+        _ => a_pos.cmp(&b_pos),
+    };
+    pinned_b
+        .cmp(&pinned_a)
+        .then(if pinned_a && pinned_b { a_pos.cmp(&b_pos) } else { order })
+}
+
+fn matches_query(item: &MediaItem, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if item.title.to_lowercase().contains(query) {
+        return true;
+    }
+    item.kind == ItemKind::Album && item.artists_text().to_lowercase().contains(query)
+}
+
+fn item_is_downloaded(core: &CoreRef, item: &MediaItem) -> bool {
+    if item.id == DOWNLOADS_ID {
+        return core.downloads.downloaded_count() > 0;
+    }
+    item.to_track().is_some() && core.downloads.is_downloaded(&item.id)
+}
+
+fn placeholder_icon(item: &MediaItem) -> IconName {
+    if item.id == DOWNLOADS_ID {
+        return IconName::FolderDown;
+    }
+    match item.kind {
+        ItemKind::Album => IconName::Disc3,
+        ItemKind::Artist => IconName::CircleUser,
+        ItemKind::Playlist => IconName::ListMusic,
+        _ => IconName::Music,
+    }
+}
+
+fn card_subtitle(item: &MediaItem) -> String {
+    if item.id == DOWNLOADS_ID {
+        return item.description.clone().unwrap_or_default();
+    }
+    match item.kind {
+        ItemKind::Playlist if item.id.len() == 2 || crate::local_library::is_local(&item.id) => {
+            crate::i18n::youtube(item.description.as_deref().unwrap_or_default())
         }
-        if crate::local_library::is_local(&id) {
-            ctx.local.delete(&id);
-            toast(&anchor, &tr!("Playlist deleted"));
-            ctx.nav.refresh_library();
-            return;
-        }
-        let api = ctx.net.client().api();
-        let pid = id.clone();
-        let handle = ctx.net.spawn(async move { crate::net::playlists::delete_playlist(&api, &pid).await });
-        let (ctx, anchor) = (ctx.clone(), anchor.clone());
-        glib::spawn_future_local(async move {
-            match handle.await {
-                Ok(Ok(())) => {
-                    toast(&anchor, &tr!("Playlist deleted"));
-                    ctx.nav.refresh_library();
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "delete playlist failed");
-                    toast(&anchor, &tr!("Failed to delete the playlist"));
-                }
-                Err(_) => {}
+        ItemKind::Playlist => item.count.as_deref().map(songs_text).unwrap_or_default(),
+        ItemKind::Album => album_subtitle(item),
+        ItemKind::Artist => artist_subtitle(item),
+        _ => item.detail(),
+    }
+}
+
+fn row_subtitle(item: &MediaItem) -> String {
+    if item.id == DOWNLOADS_ID {
+        return item.description.clone().unwrap_or_default();
+    }
+    match item.kind {
+        ItemKind::Playlist if item.id.len() == 2 => {
+            let mut text = tr!("Automatic Playlist");
+            if let Some(count) = &item.count {
+                text.push_str(&format!(" \u{b7} {}", songs_text(count)));
             }
-        });
-    });
-    dialog.present(Some(&parent));
+            text
+        }
+        ItemKind::Playlist if crate::local_library::is_local(&item.id) => {
+            crate::i18n::youtube(item.description.as_deref().unwrap_or_default())
+        }
+        ItemKind::Playlist => item.count.as_deref().map(songs_text).unwrap_or_default(),
+        ItemKind::Album => album_subtitle(item),
+        ItemKind::Artist => artist_subtitle(item),
+        _ => item.detail(),
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sorted(sort: u32) -> Vec<&'static str> {
-        let row = |title: &str, position: u32, pinned: bool| SortRow { pinned, title: title.to_lowercase(), position };
-        let mut rows = [row("Liked", 0, true), row("banana", 1, false), row("Apple", 2, false), row("cherry", 3, false)];
-        rows.sort_by(|a, b| compare_rows(sort, a, b));
-        rows.iter().map(|r| match r.title.as_str() { "liked" => "Liked", "banana" => "banana", "apple" => "Apple", _ => "cherry" }).collect()
+fn album_subtitle(item: &MediaItem) -> String {
+    let mut parts = Vec::new();
+    let artists = item.artists_text();
+    if !artists.is_empty() {
+        parts.push(artists);
     }
-
-    #[test]
-    fn every_order_keeps_the_pinned_lists_on_top() {
-        assert_eq!(sorted(SORT_RECENT), ["Liked", "banana", "Apple", "cherry"]);
-        assert_eq!(sorted(SORT_OLDEST), ["Liked", "cherry", "Apple", "banana"]);
-        assert_eq!(sorted(SORT_NAME), ["Liked", "Apple", "banana", "cherry"]);
-        assert_eq!(sorted(SORT_NAME_REVERSED), ["Liked", "cherry", "banana", "Apple"]);
+    parts.push(item.item_type.clone().unwrap_or_else(|| tr!("Album")));
+    if let Some(year) = &item.year {
+        parts.push(year.clone());
     }
-    use crate::model::Person;
+    parts.join(" \u{b7} ")
+}
 
-    #[test]
-    fn the_search_matches_a_title_anywhere_in_it() {
-        let playlist = MediaItem { kind: ItemKind::Playlist, title: "Miku Favorites".into(), ..MediaItem::default() };
-        assert!(matches_query(&playlist, "miku"));
-        assert!(matches_query(&playlist, "favorites"), "not just the start");
-        assert!(!matches_query(&playlist, "luka"));
+fn songs_text(count: &str) -> String {
+    match count.parse::<u64>() {
+        Ok(n) => trn!("{n} song", "{n} songs", n),
+        Err(_) => tr!("{count} songs", count = count),
     }
+}
 
-    #[test]
-    fn an_album_also_matches_the_artist_behind_it() {
-        let album = MediaItem {
-            kind: ItemKind::Album,
-            title: "Draining Love Story".into(),
-            artists: vec![Person { name: "Sewerslvt".into(), id: None }],
-            ..MediaItem::default()
-        };
-        assert!(matches_query(&album, "sewerslvt"));
+fn is_bare_count(text: &str) -> bool {
+    let text = text.trim();
+    let digits = text.trim_end_matches(['K', 'M', 'B', 'k', 'm', 'b']).trim_end();
+    !digits.is_empty()
+        && text.len() - digits.len() <= 2
+        && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+}
 
-        // A playlist by the same author does not: only albums carry artists
-        // into the match, which is the rule _apply_library_filter used.
-        let playlist = MediaItem { kind: ItemKind::Playlist, artists: album.artists.clone(), ..MediaItem::default() };
-        assert!(!matches_query(&playlist, "sewerslvt"));
-    }
-
-    fn card(id: &str, author: Option<&str>) -> MediaItem {
-        MediaItem {
-            kind: ItemKind::Playlist,
-            id: id.to_owned(),
-            title: "A playlist".to_owned(),
-            artists: author.into_iter().map(|name| Person { name: name.to_owned(), id: None }).collect(),
-            ..MediaItem::default()
-        }
-    }
-
-    #[test]
-    fn a_card_in_your_own_name_is_yours() {
-        assert!(owns_playlist(Some("Mohamad Obeid"), &card("PLl4feRsMPyje", Some("Mohamad Obeid"))));
-        assert!(owns_playlist(Some("Mohamad Obeid"), &card("PLnoauthor", None)), "your own lists often show no author");
-        assert!(!owns_playlist(Some("Mohamad Obeid"), &card("PLsaved", Some("Someone Else"))));
-    }
-
-    #[test]
-    fn the_lists_youtube_keeps_are_never_yours() {
-        for id in ["LM", "SE", "SS", "VLLM"] {
-            assert!(!owns_playlist(Some("Mohamad Obeid"), &card(id, Some("Mohamad Obeid"))), "{id}");
-        }
-        assert!(!owns_playlist(Some("Mohamad Obeid"), &card("MPREb_abc", Some("Mohamad Obeid"))), "an album is not a playlist of yours");
-    }
-
-    #[test]
-    fn signed_out_nothing_is_yours() {
-        assert!(!owns_playlist(None, &card("PLl4feRsMPyje", Some("Mohamad Obeid"))));
-        assert!(!owns_playlist(Some(""), &card("PLl4feRsMPyje", None)));
+fn artist_subtitle(item: &MediaItem) -> String {
+    match &item.subscribers {
+        Some(subs) if is_bare_count(subs) => tr!("{count} subscribers", count = subs),
+        Some(subs) => crate::i18n::youtube(subs),
+        None => String::new(),
     }
 }
