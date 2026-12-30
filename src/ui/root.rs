@@ -98,7 +98,7 @@ impl PageView {
     }
 
     fn is_filterable(&self) -> bool {
-        matches!(self, PageView::Playlist(_) | PageView::Discography(_) | PageView::AllMoods(_) | PageView::History(_))
+        matches!(self, PageView::Playlist(_) | PageView::Discography(_, _) | PageView::AllMoods(_, _) | PageView::History(_))
     }
 
     fn is_refreshable(&self) -> bool {
@@ -108,8 +108,8 @@ impl PageView {
     fn set_filter(&self, text: &str, cx: &mut App) {
         match self {
             PageView::Playlist(page) => page.update(cx, |page, cx| page.set_filter(text, cx)),
-            PageView::Discography(page) => page.update(cx, |page, cx| page.set_filter(text, cx)),
-            PageView::AllMoods(page) => page.update(cx, |page, cx| page.set_filter(text, cx)),
+            PageView::Discography(page, _) => page.update(cx, |page, cx| page.set_filter(text, cx)),
+            PageView::AllMoods(page, _) => page.update(cx, |page, cx| page.set_filter(text, cx)),
             PageView::History(page) => page.update(cx, |page, cx| page.set_filter(text, cx)),
             PageView::Artist(_, _) | PageView::Category(_, _) => {}
         }
@@ -1502,10 +1502,6 @@ impl AppRoot {
                         .ghost()
                         .rounded_full()
                         .p(px(2.0))
-                        .hover({
-                            let hover = theme.hover;
-                            move |style| style.bg(hover)
-                        })
                         .child(avatar),
                 )
                 .content(move |_state, _window, _cx| {
