@@ -3,6 +3,7 @@
 //! visualizer and a Queue / Lyrics panel.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::Selectable as _;

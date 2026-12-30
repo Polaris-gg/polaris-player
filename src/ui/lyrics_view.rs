@@ -6,6 +6,7 @@
 //! A single reusable entity, hosted by the desktop cover view and the expanded
 //! player.
 
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::*;

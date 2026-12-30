@@ -2,6 +2,7 @@
 //! click-to-play, remove, and drag-to-reorder.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::*;

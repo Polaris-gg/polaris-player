@@ -1,6 +1,7 @@
 //! Small shared building blocks used by pages, the player bar and dialogs.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, WindowExt as _};
