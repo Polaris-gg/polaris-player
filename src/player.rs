@@ -9,7 +9,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use gio::prelude::*;
 use tokio::task::AbortHandle;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioEvents, AudioHandle, AudioTelemetry};
@@ -20,8 +19,7 @@ use crate::net::NetHandle;
 use crate::paths::Paths;
 use crate::net::ytmusic::AuthState;
 use crate::queue::{Bounds, Queue, QueueSource, Step};
-use crate::state::{PlayerState, QueueEntry};
-use gtk::glib;
+use crate::state::PlayerState;
 
 const STREAM_RETRY_MAX: u8 = 2;
 
@@ -169,7 +167,8 @@ pub struct Player {
     /// `restore_queue` in the prefs: the queue is saved as it changes and comes back at startup.
     keep_session: Cell<bool>,
     /// A save is waiting for the queue to stop changing.
-    session_save: RefCell<Option<glib::SourceId>>,
+    /// A debounced session save is pending.
+    session_save: Cell<bool>,
     /// The song a restored session stopped in and how far, for the first play to seek to.
     resume: RefCell<Option<(String, f64)>>,
 }
@@ -208,7 +207,7 @@ impl Player {
             swapping: Cell::new(false),
             session_file: crate::session::file(paths),
             keep_session: Cell::new(session_allowed() && paths.read_prefs().get("restore_queue").and_then(|v| v.as_bool()).unwrap_or(true)),
-            session_save: RefCell::new(None),
+            session_save: Cell::new(false),
             resume: RefCell::new(None),
         })
     }
@@ -268,7 +267,7 @@ impl Player {
         let wanted = video_id.0.clone();
         let handle = self.net.spawn(async move { crate::net::playlists::get_watch_playlist(&*api, Some(&wanted), None, 1, false).await });
         let weak = self.weak_self();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let album = handle.await.ok().and_then(Result::ok).and_then(|w| w.tracks.into_iter().map(|t| t.track).find(|t| t.video_id == video_id)).and_then(|t| t.album);
             if let (Some(player), Some(album)) = (weak.upgrade(), album) {
                 // Only the album: the row's own title and artists stay as the listener saw them.
@@ -344,26 +343,26 @@ impl Player {
 
     /// Save soon, once a burst of queue changes has passed.
     fn schedule_session_save(&self) {
-        if !self.keep_session.get() || self.session_save.borrow().is_some() {
+        if !self.keep_session.get() || self.session_save.get() {
             return;
         }
+        self.session_save.set(true);
         let weak = self.weak_self();
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+        crate::tasks::spawn_after(std::time::Duration::from_millis(1500), move || {
             if let Some(player) = weak.upgrade() {
-                player.session_save.take();
-                player.save_session();
+                if player.session_save.get() {
+                    player.session_save.set(false);
+                    player.save_session();
+                }
             }
         });
-        self.session_save.replace(Some(id));
     }
 
     fn save_session(&self) {
         if !self.keep_session.get() {
             return;
         }
-        if let Some(id) = self.session_save.take() {
-            id.remove();
-        }
+        self.session_save.set(false);
         let queue = self.queue.borrow().snapshot();
         if queue.tracks.is_empty() {
             crate::session::clear(&self.session_file);
@@ -490,7 +489,7 @@ impl Player {
             .net
             .spawn(async move { client.rate_song(vid.as_str(), status).await });
         let weak = self.weak_self();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let Ok(Err(err)) = handle.await else { return };
             tracing::warn!(%err, %video_id, "rating failed");
             if let Some(player) = weak.upgrade() {
@@ -555,7 +554,7 @@ impl Player {
 
         let weak = Rc::downgrade(self);
         let control = events.control;
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             while let Ok(event) = control.recv().await {
                 let Some(player) = weak.upgrade() else { break };
                 player.on_audio_event(event);
@@ -564,7 +563,7 @@ impl Player {
 
         let weak = Rc::downgrade(self);
         let telemetry = events.telemetry;
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             while let Ok(item) = telemetry.recv().await {
                 let Some(player) = weak.upgrade() else { break };
                 player.on_telemetry(item);
@@ -573,7 +572,7 @@ impl Player {
 
         let weak = Rc::downgrade(self);
         let mut auth = self.net.client().subscribe_auth();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             loop {
                 let snapshot = auth.borrow_and_update().clone();
                 let Some(player) = weak.upgrade() else { break };
@@ -929,7 +928,7 @@ impl Player {
         if crate::net::offline::sealed() {
             if !arm_only {
                 let weak = self.weak_self();
-                glib::idle_add_local_once(move || {
+                crate::tasks::spawn_idle(move || {
                     if let Some(player) = weak.upgrade().filter(|p| p.current.get() == generation) {
                         player.skip_to_downloaded();
                     }
@@ -980,7 +979,7 @@ impl Player {
         }
 
         let weak = self.weak_self();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let outcome = handle.await;
             let Some(player) = weak.upgrade() else { return };
             let Ok((twin, result)) = outcome else { return };
@@ -1058,7 +1057,7 @@ impl Player {
         let id = video_id.clone();
         let handle = self.net.spawn(async move { resolver.resolve(id, None).await.is_ok() });
         let weak = self.weak_self();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let (Some(player), Ok(true)) = (weak.upgrade(), handle.await) else { return };
             if player.current.get() == generation {
                 player.apply_gain(&video_id);
@@ -1507,72 +1506,26 @@ impl Player {
         self.emit_play(PlayEvent::Refined(changed));
     }
 
-    /// Mirror the current index into the store and flip the `playing` flag on the affected rows.
+    /// Mirror the current index into the store. Rows follow the playing id
+    /// through `PlayerState::is_playing_id`, so no per-row model update is needed.
     fn mark_current(&self, index: Option<usize>) {
         let value = index.map(|i| i as i32).unwrap_or(-1);
         if self.state.current_index() != value {
             self.state.set_current_index(value);
             self.schedule_session_save();
         }
-        let paused = self.state.status() != PlaybackStatus::Playing;
-        let model = self.state.queue_model();
-        for i in 0..model.n_items() {
-            if let Some(entry) = model.item(i).and_downcast::<QueueEntry>() {
-                let playing = index == Some(i as usize);
-                if entry.playing() != playing {
-                    entry.set_playing(playing);
-                }
-                if entry.paused() != paused {
-                    entry.set_paused(paused);
-                }
-            }
-        }
     }
 
-    /// Keep the playing row's pause indicator in step with the transport state.
-    fn sync_paused_flag(&self) {
-        let paused = self.state.status() != PlaybackStatus::Playing;
-        let model = self.state.queue_model();
-        for i in 0..model.n_items() {
-            if let Some(entry) = model.item(i).and_downcast::<QueueEntry>() {
-                if entry.paused() != paused {
-                    entry.set_paused(paused);
-                }
-            }
-        }
-    }
+    /// Rows read the transport status straight from `PlayerState`; nothing to mirror.
+    fn sync_paused_flag(&self) {}
 
-    /// Rebuild the ListStore after a structural change.
-    /// Mirror the queue into the list model the panels bind to.
-    ///
-    /// Only the rows that differ are replaced. This used to swap all of them,
-    /// and with a queue of 951 that rebuilt every row widget in both queue
-    /// views on each sync, which is also when blank tiles showed up in the list.
+    /// Publish the queue summary after a structural change. The queue itself
+    /// stays owned by `Player`; UI panels read it through `queue_tracks()`.
     fn sync_queue_model(&self) {
-        let paused = self.state.status() != PlaybackStatus::Playing;
         let (tracks, current) = {
             let q = self.queue.borrow();
             (q.tracks().to_vec(), q.current())
         };
-        let model = self.state.queue_model();
-        let old: Vec<QueueEntry> = (0..model.n_items()).filter_map(|i| model.item(i).and_downcast::<QueueEntry>()).collect();
-        let old_ids: Vec<String> = old.iter().map(|e| e.video_id()).collect();
-        let new_ids: Vec<String> = tracks.iter().map(|t| t.video_id.0.clone()).collect();
-        let (prefix, suffix) = crate::state::queue_entry::shared_ends(&old_ids, &new_ids);
-
-        let middle: Vec<QueueEntry> = tracks[prefix..tracks.len() - suffix].iter().enumerate().map(|(offset, t)| QueueEntry::new((prefix + offset) as u32, t, Some(prefix + offset) == current, paused)).collect();
-        let removed = old.len() - prefix - suffix;
-        if removed > 0 || !middle.is_empty() {
-            model.splice(prefix as u32, removed as u32, &middle);
-        }
-        // The rows that stayed: new positions after the middle moved, fresh metadata, the play marker.
-        for (i, entry) in old[..prefix].iter().enumerate() {
-            entry.update(i as u32, &tracks[i], Some(i) == current, paused);
-        }
-        for (offset, entry) in old[old.len() - suffix..].iter().enumerate() {
-            let i = tracks.len() - suffix + offset;
-            entry.update(i as u32, &tracks[i], Some(i) == current, paused);
-        }
         self.state.set_queue_length(tracks.len() as u32);
         self.state.set_queue_duration(tracks.iter().filter_map(|t| t.duration_seconds).sum::<u32>());
         let source_title = self.queue.borrow().source_title().to_owned();
@@ -1689,7 +1642,7 @@ impl Player {
         let seed = seed.to_owned();
         let handle = self.net.spawn(async move { crate::net::playlists::radio_tracks(&api, Some(&seed), None).await });
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let watch = match handle.await {
                 Ok(Ok(watch)) => watch,
                 Ok(Err(err)) => {
@@ -1731,7 +1684,7 @@ impl Player {
         let (vid, list) = (video_id.clone(), playlist_id.clone());
         let handle = self.net.spawn(async move { crate::net::playlists::get_watch_playlist(&api, Some(&vid), list.as_deref(), 50, false).await });
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             match handle.await {
                 Ok(Ok(watch)) => {
                     let tracks: Vec<Track> = watch.tracks.into_iter().map(|t| t.track).collect();
@@ -1761,7 +1714,7 @@ impl Player {
                 .await
         });
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             match handle.await {
                 Ok(Ok(watch)) => {
                     let tracks: Vec<Track> = watch.tracks.into_iter().map(|t| t.track).collect();
@@ -1847,7 +1800,7 @@ impl Player {
             fresh
         });
         let weak = self.me.clone();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let fresh = handle.await.unwrap_or_default();
             let Some(player) = weak.upgrade() else { return };
             player.infinite_fetching.set(false);
@@ -1901,7 +1854,7 @@ impl Player {
             fresh
         });
         let weak = self.me.clone();
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let fresh = handle.await.unwrap_or_default();
             let Some(player) = weak.upgrade() else { return };
             player.infinite_fetching.set(false);

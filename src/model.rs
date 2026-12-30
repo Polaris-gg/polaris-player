@@ -143,9 +143,8 @@ impl Track {
     }
 }
 
-/// Logical playback state shown to the UI. Registered as a GLib enum so it can be a GObject property.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
-#[enum_type(name = "MxPlaybackStatus")]
+/// Logical playback state shown to the UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
     #[default]
     Stopped,
@@ -154,8 +153,7 @@ pub enum PlaybackStatus {
     Paused,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
-#[enum_type(name = "MxRepeatMode")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RepeatMode {
     #[default]
     Off,

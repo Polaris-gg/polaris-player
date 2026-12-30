@@ -1,143 +1,391 @@
 //! `PlayerState`: the single UI-facing store.
 //!
-//! Lives on the GTK thread only. Widgets bind to its properties with
-//! `bind_property` / `PropertyExpression` and read the queue through its
-//! `gio::ListStore`. Nothing outside the GTK thread ever holds a reference.
-//! Only `player::Player` writes to it, in response to events from the audio
-//! thread and results from the network runtime.
+//! A plain Rust struct with interior mutability instead of the GObject the
+//! GTK port used. Every setter publishes a [`PlayerEvent`] on an unbounded
+//! channel; the GPUI layer owns a `PlayerHub` entity whose pump forwards those
+//! events to the UI as GPUI notifications. Nothing here knows about GPUI, so
+//! the player core stays testable without a window.
 
-use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::OnceLock;
+use std::cell::{Cell, RefCell};
 
-use glib::prelude::*;
-use glib::subclass::prelude::*;
-use glib::subclass::Signal;
+use async_channel::{Receiver, Sender};
 
 use crate::model::{PlaybackStatus, RepeatMode};
 
-pub mod media_object;
-pub mod track_object;
-pub mod queue_entry;
-pub use media_object::{MediaObject, sync_store};
-pub use queue_entry::QueueEntry;
-
-mod imp {
-    use super::*;
-
-    #[derive(Default, glib::Properties)]
-    #[properties(wrapper_type = super::PlayerState)]
-    pub struct PlayerState {
-        #[property(get, set, builder(PlaybackStatus::Stopped))]
-        pub status: Cell<PlaybackStatus>,
-        #[property(get, set)]
-        pub position: Cell<f64>,
-        #[property(get, set)]
-        pub duration: Cell<f64>,
-
-        #[property(get, set)]
-        pub title: RefCell<String>,
-        #[property(get, set)]
-        pub artist: RefCell<String>,
-        #[property(get, set)]
-        pub thumbnail_url: RefCell<String>,
-        #[property(get, set)]
-        pub video_id: RefCell<String>,
-        /// The id the listener picked when the audio-version swap replaced it, else empty.
-        #[property(get, set)]
-        pub source_video_id: RefCell<String>,
-        #[property(get, set)]
-        pub like_status: RefCell<String>,
-        /// The playing track is a live stream: no length, no seeking.
-        #[property(get, set)]
-        pub live: Cell<bool>,
-
-        #[property(get, set, minimum = 0.0, maximum = 1.0, default = 1.0)]
-        pub volume: Cell<f64>,
-        #[property(get, set)]
-        pub muted: Cell<bool>,
-        #[property(get, set)]
-        pub shuffle: Cell<bool>,
-        #[property(get, set, builder(RepeatMode::Off))]
-        pub repeat: Cell<RepeatMode>,
-
-        /// Index of the playing track in `queue`, or -1.
-        #[property(get, set, default = -1)]
-        pub current_index: Cell<i32>,
-        #[property(get, set)]
-        pub queue_length: Cell<u32>,
-        /// Seconds of every queued track with a known length, summed.
-        #[property(get, set)]
-        pub queue_duration: Cell<u32>,
-        /// The playlist, album or radio the queue came from, else empty.
-        #[property(get, set)]
-        pub queue_source_title: RefCell<String>,
-
-        #[property(get, set)]
-        pub authenticated: Cell<bool>,
-        #[property(get, set)]
-        pub account_name: RefCell<String>,
-        #[property(get, set)]
-        pub account_handle: RefCell<String>,
-        #[property(get, set)]
-        pub account_photo_url: RefCell<String>,
-
-        pub queue: OnceCell<gio::ListStore>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for PlayerState {
-        const NAME: &'static str = "MxPlayerState";
-        type Type = super::PlayerState;
-    }
-
-    #[glib::derived_properties]
-    impl ObjectImpl for PlayerState {
-        fn signals() -> &'static [Signal] {
-            static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
-            SIGNALS.get_or_init(|| {
-                vec![
-                    // video_id, title, message
-                    Signal::builder("track-error")
-                        .param_types([String::static_type(), String::static_type(), String::static_type()])
-                        .build(),
-                    // Structural queue change: the ListStore was rebuilt.
-                    Signal::builder("queue-changed").build(),
-                    // The listener started something: a new queue plays from here.
-                    Signal::builder("queue-started").build(),
-                    // Short message for a toast (rating failed, and similar).
-                    Signal::builder("notice").param_types([String::static_type()]).build(),
-                    // The position jumped somewhere clients cannot predict.
-                    Signal::builder("seeked").param_types([f64::static_type()]).build(),
-                ]
-            })
-        }
-
-        fn constructed(&self) {
-            self.parent_constructed();
-            self.like_status.replace("INDIFFERENT".to_owned());
-        }
-    }
+/// Fine-grained change notifications published by [`PlayerState`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerEvent {
+    /// Playing, paused, stopped or loading.
+    Status,
+    /// Position or duration moved.
+    Position,
+    /// Title, artist, cover, video id or like status changed.
+    Track,
+    /// Volume or mute changed.
+    Volume,
+    /// Shuffle or repeat mode changed.
+    Modes,
+    /// Queue contents, current index or queue summary changed.
+    Queue,
+    /// Sign-in state or account profile changed.
+    Auth,
+    /// The listener started something: a new queue plays from here.
+    QueueStarted,
+    /// A short message for a toast.
+    Notice(String),
+    /// The position jumped somewhere clients cannot predict.
+    Seeked(f64),
+    /// A track failed to load or play.
+    TrackError { video_id: String, title: String, message: String },
 }
 
-glib::wrapper! {
-    pub struct PlayerState(ObjectSubclass<imp::PlayerState>);
-}
-
-impl Default for PlayerState {
-    fn default() -> Self {
-        Self::new()
-    }
+pub struct PlayerState {
+    /// One sender per subscriber (the GPUI hub, MPRIS, presence, ...).
+    events: RefCell<Vec<Sender<PlayerEvent>>>,
+    status: Cell<PlaybackStatus>,
+    position: Cell<f64>,
+    duration: Cell<f64>,
+    title: RefCell<String>,
+    artist: RefCell<String>,
+    thumbnail_url: RefCell<String>,
+    video_id: RefCell<String>,
+    /// The id the listener picked when the audio-version swap replaced it, else empty.
+    source_video_id: RefCell<String>,
+    like_status: RefCell<String>,
+    /// The playing track is a live stream: no length, no seeking.
+    live: Cell<bool>,
+    volume: Cell<f64>,
+    muted: Cell<bool>,
+    shuffle: Cell<bool>,
+    repeat: Cell<RepeatMode>,
+    /// Index of the playing track in the queue, or -1.
+    current_index: Cell<i32>,
+    queue_length: Cell<u32>,
+    /// Seconds of every queued track with a known length, summed.
+    queue_duration: Cell<u32>,
+    /// The playlist, album or radio the queue came from, else empty.
+    queue_source_title: RefCell<String>,
+    authenticated: Cell<bool>,
+    account_name: RefCell<String>,
+    account_handle: RefCell<String>,
+    account_photo_url: RefCell<String>,
 }
 
 impl PlayerState {
     pub fn new() -> Self {
-        glib::Object::new()
+        Self {
+            events: RefCell::new(Vec::new()),
+            status: Cell::new(PlaybackStatus::Stopped),
+            position: Cell::new(0.0),
+            duration: Cell::new(0.0),
+            title: RefCell::new(String::new()),
+            artist: RefCell::new(String::new()),
+            thumbnail_url: RefCell::new(String::new()),
+            video_id: RefCell::new(String::new()),
+            source_video_id: RefCell::new(String::new()),
+            like_status: RefCell::new("INDIFFERENT".to_owned()),
+            live: Cell::new(false),
+            volume: Cell::new(1.0),
+            muted: Cell::new(false),
+            shuffle: Cell::new(false),
+            repeat: Cell::new(RepeatMode::Off),
+            current_index: Cell::new(-1),
+            queue_length: Cell::new(0),
+            queue_duration: Cell::new(0),
+            queue_source_title: RefCell::new(String::new()),
+            authenticated: Cell::new(false),
+            account_name: RefCell::new(String::new()),
+            account_handle: RefCell::new(String::new()),
+            account_photo_url: RefCell::new(String::new()),
+        }
     }
 
-    /// Queue as a list model of `QueueEntry`. Rows bind to its properties.
-    pub fn queue_model(&self) -> gio::ListStore {
-        self.imp().queue.get_or_init(gio::ListStore::new::<QueueEntry>).clone()
+    /// Subscribe to state changes. Each subscriber gets every event from now on.
+    pub fn subscribe(&self) -> Receiver<PlayerEvent> {
+        let (tx, rx) = async_channel::unbounded();
+        self.events.borrow_mut().push(tx);
+        rx
     }
+
+    fn emit(&self, event: PlayerEvent) {
+        // Unbounded sends never block. Drop senders whose receiver went away.
+        self.events.borrow_mut().retain(|tx| tx.try_send(event.clone()).is_ok());
+    }
+
+    // -- playback -----------------------------------------------------------
+
+    pub fn status(&self) -> PlaybackStatus {
+        self.status.get()
+    }
+
+    pub fn set_status(&self, value: PlaybackStatus) {
+        if self.status.get() != value {
+            self.status.set(value);
+            self.emit(PlayerEvent::Status);
+        }
+    }
+
+    pub fn position(&self) -> f64 {
+        self.position.get()
+    }
+
+    pub fn set_position(&self, value: f64) {
+        if self.position.get() != value {
+            self.position.set(value);
+            self.emit(PlayerEvent::Position);
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.duration.get()
+    }
+
+    pub fn set_duration(&self, value: f64) {
+        if self.duration.get() != value {
+            self.duration.set(value);
+            self.emit(PlayerEvent::Position);
+        }
+    }
+
+    // -- current track ------------------------------------------------------
+
+    pub fn title(&self) -> String {
+        self.title.borrow().clone()
+    }
+
+    pub fn set_title(&self, value: String) {
+        let mut slot = self.title.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn artist(&self) -> String {
+        self.artist.borrow().clone()
+    }
+
+    pub fn set_artist(&self, value: String) {
+        let mut slot = self.artist.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn thumbnail_url(&self) -> String {
+        self.thumbnail_url.borrow().clone()
+    }
+
+    pub fn set_thumbnail_url(&self, value: String) {
+        let mut slot = self.thumbnail_url.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn video_id(&self) -> String {
+        self.video_id.borrow().clone()
+    }
+
+    pub fn set_video_id(&self, value: String) {
+        let mut slot = self.video_id.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn source_video_id(&self) -> String {
+        self.source_video_id.borrow().clone()
+    }
+
+    pub fn set_source_video_id(&self, value: String) {
+        let mut slot = self.source_video_id.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn like_status(&self) -> String {
+        self.like_status.borrow().clone()
+    }
+
+    pub fn set_like_status(&self, value: String) {
+        let mut slot = self.like_status.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    pub fn live(&self) -> bool {
+        self.live.get()
+    }
+
+    pub fn set_live(&self, value: bool) {
+        if self.live.get() != value {
+            self.live.set(value);
+            self.emit(PlayerEvent::Track);
+        }
+    }
+
+    // -- transport ----------------------------------------------------------
+
+    pub fn volume(&self) -> f64 {
+        self.volume.get()
+    }
+
+    pub fn set_volume(&self, value: f64) {
+        let value = value.clamp(0.0, 1.0);
+        if (self.volume.get() - value).abs() > f64::EPSILON {
+            self.volume.set(value);
+            self.emit(PlayerEvent::Volume);
+        }
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.get()
+    }
+
+    pub fn set_muted(&self, value: bool) {
+        if self.muted.get() != value {
+            self.muted.set(value);
+            self.emit(PlayerEvent::Volume);
+        }
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle.get()
+    }
+
+    pub fn set_shuffle(&self, value: bool) {
+        if self.shuffle.get() != value {
+            self.shuffle.set(value);
+            self.emit(PlayerEvent::Modes);
+        }
+    }
+
+    pub fn repeat(&self) -> RepeatMode {
+        self.repeat.get()
+    }
+
+    pub fn set_repeat(&self, value: RepeatMode) {
+        if self.repeat.get() != value {
+            self.repeat.set(value);
+            self.emit(PlayerEvent::Modes);
+        }
+    }
+
+    // -- queue summary ------------------------------------------------------
+
+    pub fn current_index(&self) -> i32 {
+        self.current_index.get()
+    }
+
+    pub fn set_current_index(&self, value: i32) {
+        if self.current_index.get() != value {
+            self.current_index.set(value);
+            self.emit(PlayerEvent::Queue);
+        }
+    }
+
+    pub fn queue_length(&self) -> u32 {
+        self.queue_length.get()
+    }
+
+    pub fn set_queue_length(&self, value: u32) {
+        if self.queue_length.get() != value {
+            self.queue_length.set(value);
+            self.emit(PlayerEvent::Queue);
+        }
+    }
+
+    pub fn queue_duration(&self) -> u32 {
+        self.queue_duration.get()
+    }
+
+    pub fn set_queue_duration(&self, value: u32) {
+        if self.queue_duration.get() != value {
+            self.queue_duration.set(value);
+            self.emit(PlayerEvent::Queue);
+        }
+    }
+
+    pub fn queue_source_title(&self) -> String {
+        self.queue_source_title.borrow().clone()
+    }
+
+    pub fn set_queue_source_title(&self, value: String) {
+        let mut slot = self.queue_source_title.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Queue);
+        }
+    }
+
+    // -- account ------------------------------------------------------------
+
+    pub fn authenticated(&self) -> bool {
+        self.authenticated.get()
+    }
+
+    pub fn set_authenticated(&self, value: bool) {
+        if self.authenticated.get() != value {
+            self.authenticated.set(value);
+            self.emit(PlayerEvent::Auth);
+        }
+    }
+
+    pub fn account_name(&self) -> String {
+        self.account_name.borrow().clone()
+    }
+
+    pub fn set_account_name(&self, value: String) {
+        let mut slot = self.account_name.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Auth);
+        }
+    }
+
+    pub fn account_handle(&self) -> String {
+        self.account_handle.borrow().clone()
+    }
+
+    pub fn set_account_handle(&self, value: String) {
+        let mut slot = self.account_handle.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Auth);
+        }
+    }
+
+    pub fn account_photo_url(&self) -> String {
+        self.account_photo_url.borrow().clone()
+    }
+
+    pub fn set_account_photo_url(&self, value: String) {
+        let mut slot = self.account_photo_url.borrow_mut();
+        if *slot != value {
+            *slot = value;
+            drop(slot);
+            self.emit(PlayerEvent::Auth);
+        }
+    }
+
+    // -- explicit events ----------------------------------------------------
 
     /// Whether `video_id` is what plays now. A row that holds a music video's
     /// id still counts after the swap to its audio version.
@@ -146,30 +394,66 @@ impl PlayerState {
     }
 
     pub fn emit_track_error(&self, video_id: &str, title: &str, message: &str) {
-        self.emit_by_name::<()>("track-error", &[&video_id, &title, &message]);
+        self.emit(PlayerEvent::TrackError {
+            video_id: video_id.to_owned(),
+            title: title.to_owned(),
+            message: message.to_owned(),
+        });
     }
 
     pub fn emit_queue_changed(&self) {
-        self.emit_by_name::<()>("queue-changed", &[]);
+        self.emit(PlayerEvent::Queue);
     }
 
     pub fn emit_queue_started(&self) {
-        self.emit_by_name::<()>("queue-started", &[]);
+        self.emit(PlayerEvent::QueueStarted);
     }
 
     pub fn emit_notice(&self, message: &str) {
-        self.emit_by_name::<()>("notice", &[&message]);
+        self.emit(PlayerEvent::Notice(message.to_owned()));
     }
 
-    /// Announce a seek, which MPRIS reports separately from position ticks.
     pub fn emit_seeked(&self, position: f64) {
-        self.emit_by_name::<()>("seeked", &[&position]);
+        self.emit(PlayerEvent::Seeked(position));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (PlayerState, async_channel::Receiver<PlayerEvent>) {
+        let state = PlayerState::new();
+        let rx = state.subscribe();
+        (state, rx)
     }
 
-    pub fn connect_seeked(&self, f: impl Fn(f64) + 'static) -> glib::SignalHandlerId {
-        self.connect_local("seeked", false, move |values| {
-            f(values.get(1).and_then(|v| v.get::<f64>().ok()).unwrap_or(0.0));
-            None
-        })
+    #[test]
+    fn setters_publish_only_on_change() {
+        let (state, rx) = state();
+        state.set_title("A".into());
+        state.set_title("A".into());
+        assert_eq!(rx.try_recv(), Ok(PlayerEvent::Track));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn audio_twin_counts_as_playing() {
+        let (state, _rx) = state();
+        state.set_video_id("twin".into());
+        state.set_source_video_id("source".into());
+        assert!(state.is_playing_id("twin"));
+        assert!(state.is_playing_id("source"));
+        assert!(!state.is_playing_id("other"));
+        assert!(!state.is_playing_id(""));
+    }
+
+    #[test]
+    fn explicit_events_carry_their_payload() {
+        let (state, rx) = state();
+        state.emit_track_error("id", "Title", "boom");
+        assert_eq!(rx.try_recv(), Ok(PlayerEvent::TrackError { video_id: "id".into(), title: "Title".into(), message: "boom".into() }));
+        state.emit_seeked(12.5);
+        assert_eq!(rx.try_recv(), Ok(PlayerEvent::Seeked(12.5)));
     }
 }

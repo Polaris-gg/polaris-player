@@ -2,13 +2,11 @@
 //! but noisy, so it only triggers a probe. A TCP connect to music.youtube.com
 //! decides, and listeners hear about real transitions once each.
 //!
-//! GTK-thread only: the probe runs on tokio, the bookkeeping does not.
+//! UI-thread only: the probe runs on tokio, the bookkeeping does not.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-use gtk::glib;
 
 use crate::net::NetHandle;
 use crate::paths::Paths;
@@ -67,7 +65,7 @@ impl Online {
         value
     }
 
-    /// `listener(online)` runs on the GTK thread each time a probe flips the state.
+    /// `listener(online)` runs on the UI thread each time a probe flips the state.
     pub fn add_listener(&self, listener: impl Fn(bool) + 'static) {
         self.listeners.borrow_mut().push(Rc::new(listener));
     }
@@ -123,7 +121,7 @@ impl Online {
             }
         });
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
+        crate::tasks::spawn(async move {
             let reachable = handle.await.unwrap_or(false);
             let Some(this) = weak.upgrade() else { return };
             this.value.set(reachable);
