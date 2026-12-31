@@ -23,9 +23,9 @@
 
   <launchable type="desktop-id">fun.staraep.PolarisPlayer.desktop</launchable>
 
-  <url type="homepage">https://github.com/prism-shader/polaris-player</url>
-  <url type="bugtracker">https://github.com/prism-shader/polaris-player/issues</url>
-  <url type="vcs-browser">https://github.com/prism-shader/polaris-player</url>
+  <url type="homepage">https://github.com/Polaris-gg/polaris-player</url>
+  <url type="bugtracker">https://github.com/Polaris-gg/polaris-player/issues</url>
+  <url type="vcs-browser">https://github.com/Polaris-gg/polaris-player</url>
   <url type="donation">https://ko-fi.com/M8P12091FB</url>
 
   <supports>
@@ -42,7 +42,7 @@
 
   <releases>
     <release version="2026-12-30.0" date="2026-12-30">
-      <url type="details">https://github.com/prism-shader/polaris-player/releases</url>
+      <url type="details">https://github.com/Polaris-gg/polaris-player/releases</url>
       <description>
         <p>Polaris Player arrives: Mixtapes rewritten on GPUI with the Polaris identity, purple-free emerald accents, refreshed icons and the same music, lyrics, downloads and library.</p>
         <ul>

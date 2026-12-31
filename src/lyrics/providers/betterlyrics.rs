@@ -12,7 +12,7 @@ use crate::lyrics::ttml::ttml_to_lines;
 const SOURCE: &str = "BetterLyrics";
 const URL: &str = "https://lyrics-api.boidu.dev/getLyrics";
 /// The app's own name. The extension's access is not for other projects, and cached lyrics are public to anyone.
-const USER_AGENT: &str = "Polaris Player (https://github.com/prism-shader/polaris-player)";
+const USER_AGENT: &str = "Polaris Player (https://github.com/Polaris-gg/polaris-player)";
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 /// A response body as a result.

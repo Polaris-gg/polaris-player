@@ -13,7 +13,7 @@ use crate::lyrics::model::{LyricsMatch, LyricsResult};
 
 const SOURCE: &str = "LRCLIB";
 const API: &str = "https://lrclib.net/api/";
-const USER_AGENT: &str = "Polaris Player (https://github.com/prism-shader/polaris-player)";
+const USER_AGENT: &str = "Polaris Player (https://github.com/Polaris-gg/polaris-player)";
 const BROWSER_USER_AGENT: &str = "PolarisPlayer/1.0";
 /// Enough for a hit. Capping low keeps the worst case at a few seconds when the chain walks several title variants and the API is sluggish.
 const TIMEOUT: Duration = Duration::from_secs(3);

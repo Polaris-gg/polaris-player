@@ -29,11 +29,11 @@ use crate::ui::root::AppRoot;
 use crate::ui::theme::AppTheme;
 
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2Flibrary";
-const REPO_URL: &str = "https://github.com/prism-shader/polaris-player";
-const ISSUES_URL: &str = "https://github.com/prism-shader/polaris-player/issues";
+const REPO_URL: &str = "https://github.com/Polaris-gg/polaris-player";
+const ISSUES_URL: &str = "https://github.com/Polaris-gg/polaris-player/issues";
 const KOFI_URL: &str = "https://ko-fi.com/M8P12091FB";
 const SPONSORS_URL: &str = "https://github.com/sponsors/m-obeid";
-const RELEASES_URL: &str = "https://github.com/prism-shader/polaris-player/releases/tag";
+const RELEASES_URL: &str = "https://github.com/Polaris-gg/polaris-player/releases/tag";
 
 pub const LOGIN_SKIPPED_PREF: &str = "login_skipped";
 pub const ONBOARDING_DONE_PREF: &str = "onboarding_done";

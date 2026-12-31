@@ -9,7 +9,7 @@ A modern YouTube Music player built in Rust with [GPUI](https://gpui.rs), Zed's 
 </div>
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![CI](https://github.com/prism-shader/polaris-player/actions/workflows/ci.yml/badge.svg)](https://github.com/prism-shader/polaris-player/actions/workflows/ci.yml)
+[![CI](https://github.com/Polaris-gg/polaris-player/actions/workflows/ci.yml/badge.svg)](https://github.com/Polaris-gg/polaris-player/actions/workflows/ci.yml)
 
 > [!NOTE]
 > Polaris Player is a GPL-3.0-or-later rebrand of [Mixtapes](https://github.com/m-obeid/Mixtapes) with the user interface fully rewritten on GPUI.
