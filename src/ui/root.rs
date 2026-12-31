@@ -356,11 +356,7 @@ impl AppRoot {
     pub fn active_title(&self, cx: &App) -> String {
         match self.stack().last() {
             Some(page) => page.title(cx),
-            None => match self.tab {
-                Tab::Home => Tab::Home.label().to_owned(),
-                Tab::Library => Tab::Library.label().to_owned(),
-                Tab::Explore => Tab::Explore.label().to_owned(),
-            },
+            None => "Polaris Player".to_owned(),
         }
     }
 
@@ -548,7 +544,7 @@ impl AppRoot {
     pub fn open_link(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim().to_owned();
         if !links::is_youtube_url(&text) {
-            self.toast(tr!("Mixtapes cannot open this link"), cx);
+            self.toast(tr!("Polaris Player cannot open this link"), cx);
             return;
         }
         if let Some(link) = links::parse(&text) {
@@ -563,7 +559,7 @@ impl AppRoot {
             let result = handle.await;
             let _ = weak.update(cx, |root, cx| match result {
                 Ok(Ok(Some(link))) => root.open_resolved_link(link, cx),
-                Ok(Ok(None)) => root.toast(tr!("Mixtapes cannot open this link"), cx),
+                Ok(Ok(None)) => root.toast(tr!("Polaris Player cannot open this link"), cx),
                 _ => root.toast(tr!("Could not open the link"), cx),
             });
         })
@@ -1296,7 +1292,11 @@ impl AppRoot {
         let player = self.core.player.clone();
         let downloads_active = self.download_fraction.is_some() || !self.download_rows.is_empty() || self.upload_status.is_some();
 
-        let mut left = div().flex().items_center().gap_1();
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(gpui_kit::img("polaris/icon.png").size(px(22.0)));
         if can_back {
             left = left.child(icon_button(
                 "header-back",
@@ -1619,7 +1619,7 @@ impl AppRoot {
                                     crate::ui::account_dialogs::open_release_notes(core_whats_new.clone(), window, cx);
                                 }
                             }))
-                            .item(PopupMenuItem::new(tr!("About Mixtapes")).icon(icon(IconName::Info, 16.0, theme_menu.fg)).on_click({
+                            .item(PopupMenuItem::new(tr!("About Polaris Player")).icon(icon(IconName::Info, 16.0, theme_menu.fg)).on_click({
                                 let core_about = core.clone();
                                 move |_, window, cx| {
                                     crate::ui::account_dialogs::open_about(&core_about, window, cx);

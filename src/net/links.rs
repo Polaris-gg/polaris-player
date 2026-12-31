@@ -22,9 +22,9 @@ pub enum Link {
 }
 
 /// The app's own link scheme. The desktop entry registers it, so the system
-/// opens `mixtapes://open?url=<link>` here. `mixtapes://music.youtube.com/...`
+/// opens `polaris://open?url=<link>` here. `polaris://music.youtube.com/...`
 /// reads as the same link over https.
-pub const SCHEME: &str = "mixtapes";
+pub const SCHEME: &str = "polaris";
 
 const HOSTS: [&str; 6] = ["music.youtube.com", "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"];
 
@@ -138,12 +138,12 @@ mod tests {
 
     #[test]
     fn the_apps_own_scheme_carries_a_link() {
-        let wrapped = "mixtapes://open?url=https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ%26list%3DPLx";
+        let wrapped = "polaris://open?url=https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ%26list%3DPLx";
         assert_eq!(parse(wrapped), song("dQw4w9WgXcQ", Some("PLx")));
         assert!(is_youtube_url(wrapped));
-        assert_eq!(parse("mixtapes://music.youtube.com/browse/MPREb_abc"), Some(Link::Album("MPREb_abc".into())));
-        assert_eq!(parse("mixtapes://open?url=mixtapes%3A%2F%2Fopen"), None, "no link inside a link");
-        assert_eq!(parse("mixtapes://open?url=https%3A%2F%2Fexample.com%2F"), None);
+        assert_eq!(parse("polaris://music.youtube.com/browse/MPREb_abc"), Some(Link::Album("MPREb_abc".into())));
+        assert_eq!(parse("polaris://open?url=mixtapes%3A%2F%2Fopen"), None, "no link inside a link");
+        assert_eq!(parse("polaris://open?url=https%3A%2F%2Fexample.com%2F"), None);
     }
 
     #[test]

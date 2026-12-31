@@ -78,13 +78,13 @@ mod win {
     }
 
     fn create_window() -> windows::core::Result<HWND> {
-        let class_name = w!("MixtapesTray");
+        let class_name = w!("PolarisPlayerTray");
         // SAFETY: plain Win32 calls with a static class name; the window is never shown.
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance.into(), lpszClassName: class_name, ..Default::default() };
             RegisterClassW(&class);
-            CreateWindowExW(WINDOW_EX_STYLE(0), class_name, w!("Mixtapes"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None)
+            CreateWindowExW(WINDOW_EX_STYLE(0), class_name, w!("Polaris Player"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None)
         }
     }
 
@@ -96,11 +96,11 @@ mod win {
         let mut data = icon_data(hwnd);
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        // SAFETY: resource 1 is the app icon build.rs embeds from windows/mixtapes.rc.
+        // SAFETY: resource 1 is the app icon build.rs embeds from windows/polaris-player.rc.
         if let Ok(icon) = unsafe { GetModuleHandleW(None).and_then(|module| LoadIconW(Some(module.into()), PCWSTR(1 as *const u16))) } {
             data.hIcon = icon;
         }
-        set_tip(&mut data, "Mixtapes");
+        set_tip(&mut data, "Polaris Player");
         // SAFETY: the data names our own window and outlives the call.
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
             tracing::warn!("tray icon was not added");
@@ -119,7 +119,7 @@ mod win {
                 let state = player.state();
                 let (title, artist) = (state.title(), state.artist());
                 let tip = match (title.is_empty(), artist.is_empty()) {
-                    (true, _) => "Mixtapes".to_owned(),
+                    (true, _) => "Polaris Player".to_owned(),
                     (false, true) => title,
                     (false, false) => format!("{title} - {artist}"),
                 };
@@ -185,7 +185,7 @@ mod win {
             item(MENU_PREVIOUS, tr!("Previous"), has_track);
             item(MENU_NEXT, tr!("Next"), bounds.can_next);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            item(MENU_SHOW, tr!("Show Mixtapes"), true);
+            item(MENU_SHOW, tr!("Show Polaris Player"), true);
             item(MENU_QUIT, tr!("Quit"), true);
             let mut point = POINT::default();
             let _ = GetCursorPos(&mut point);

@@ -15,7 +15,7 @@ use crate::lyrics::ttml::ttml_to_lines;
 
 const SOURCE: &str = "Unison";
 const URL: &str = "https://unison.boidu.dev/lyrics";
-const USER_AGENT: &str = "Mixtapes (https://github.com/m-obeid/Mixtapes)";
+const USER_AGENT: &str = "Polaris Player (https://github.com/prism-shader/polaris-player)";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The API allows 120 reads a minute per address.
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);

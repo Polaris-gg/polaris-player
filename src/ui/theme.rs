@@ -1,4 +1,4 @@
-//! Mixtapes colour system for GPUI.
+//! Polaris Player colour system for GPUI.
 //!
 //! Mirrors the Adwaita palette the GTK app used: the same dark/light surface
 //! tokens, optional cover-derived dynamic accent, optional accent-tinted
@@ -82,11 +82,11 @@ fn hex(v: &str) -> Rgb {
 
 const WHITE: Rgb = (1.0, 1.0, 1.0);
 const BLACK: Rgb = (0.0, 0.0, 0.0);
-const DARK_ACCENT: &str = "#3584e4";
-const LIGHT_ACCENT: &str = "#3584e4";
-/// Adwaita's standalone blue for text/links on dark and light surfaces.
-const DARK_ACCENT_STANDALONE: &str = "#78aeed";
-const LIGHT_ACCENT_STANDALONE: &str = "#1c71d8";
+const DARK_ACCENT: &str = "#00805a";
+const LIGHT_ACCENT: &str = "#007955";
+/// Polaris emerald for text/links and fills on dark and light surfaces.
+const DARK_ACCENT_STANDALONE: &str = "#00d49c";
+const LIGHT_ACCENT_STANDALONE: &str = "#007955";
 
 impl AppTheme {
     /// Build a theme from the colour scheme, an optional cover accent and an
@@ -97,29 +97,30 @@ impl AppTheme {
 
         let default_solid = base(DARK_ACCENT, LIGHT_ACCENT);
         let default_standalone = base(DARK_ACCENT_STANDALONE, LIGHT_ACCENT_STANDALONE);
-        let view_base = base("#1e1e20", "#ffffff");
+        let view_base = base("#0a0a0a", "#fcfcfc");
 
         let (solid, standalone) = match accent {
             Some(a) => {
                 let solid = color::clamp_lightness(a, 0.45, 0.85);
-                // Keep the filled accent readable against the window edge.
-                let solid = color::ensure_contrast(solid, base("#242424", "#fafafa"), 3.0);
+                // Keep the filled accent readable against the Polaris surface.
+                let solid = color::ensure_contrast(solid, base("#0a0a0a", "#fcfcfc"), 3.0);
                 let view_bg = color::mix(view_base, solid, if dark { 0.10 } else { 0.12 });
                 let standalone = color::ensure_contrast(solid, view_bg, color::WCAG_AAA);
                 (solid, standalone)
             }
             None => (default_solid, default_standalone),
         };
-        let accent_fg = color::best_foreground(solid, 3.5);
+        let accent_fg = WHITE;
 
-        let window_base = base("#222226", "#fafafb");
-        let view_base = base("#1e1e20", "#ffffff");
-        let header_base = base("#2e2e32", "#ffffff");
-        let sidebar_base = base("#2a2a2e", "#ebebed");
-        let popover_base = base("#38383c", "#ffffff");
+        let window_base = base("#0a0a0a", "#fcfcfc");
+        let view_base = base("#0a0a0a", "#fcfcfc");
+        let header_base = base("#0a0a0a", "#fcfcfc");
+        let sidebar_base = base("#000000", "#fafafa");
+        let popover_base = base("#111111", "#ffffff");
+        let card_base = base("#111111", "#ffffff");
 
         let tinted = tinted && accent.is_some();
-        let mix_amount = if dark { 0.10 } else { 0.12 };
+        let mix_amount = if dark { 0.10 } else { 0.08 };
         let surface = |base: Rgb| if tinted { color::mix(base, solid, mix_amount) } else { base };
 
         let window_bg = surface(window_base);
@@ -127,18 +128,19 @@ impl AppTheme {
         let header_bg = surface(header_base);
         let sidebar_bg = surface(sidebar_base);
         let popover_bg = surface(popover_base);
+        let card_bg = surface(card_base);
 
-        let fg = if dark { WHITE } else { (0.0, 0.0, 0.0) };
-        let dim = if dark { (0.72, 0.72, 0.74) } else { (0.34, 0.34, 0.37) };
-        let border = if dark { (1.0, 1.0, 1.0) } else { (0.0, 0.0, 0.0) };
+        let fg = if dark { hex("#f5f5f5") } else { hex("#27272a") };
+        let dim = if dark { hex("#818181") } else { hex("#71717b") };
+        let border = if dark { WHITE } else { hex("#e4e4e7") };
 
-        let playing_row = color::mix(view_bg, solid, 0.18);
-        let playing_fg = color::ensure_contrast(standalone, playing_row, color::WCAG_AAA);
+        let playing_row = color::mix(view_bg, solid, if dark { 0.18 } else { 0.12 });
+        let playing_fg = if dark { standalone } else { color::ensure_contrast(standalone, playing_row, color::WCAG_AAA) };
 
         let (danger, warning, success) = if dark {
-            (hex("#e01b24"), hex("#f5c211"), hex("#2ec27e"))
+            (hex("#fb414a"), hex("#fe9a00"), hex("#00bc7d"))
         } else {
-            (hex("#c30000"), hex("#e5a50a"), hex("#26a269"))
+            (hex("#fb2c36"), hex("#fe9a00"), hex("#00bc7d"))
         };
 
         Self {
@@ -147,23 +149,23 @@ impl AppTheme {
             view_bg: hsla(view_bg, 1.0),
             header_bg: hsla(header_bg, if blur_active { 0.0 } else { 1.0 }),
             sidebar_bg: hsla(sidebar_bg, if blur_active { 0.35 } else { 1.0 }),
-            card_bg: if dark { hsla((1.0, 1.0, 1.0), 0.08) } else { hsla((0.0, 0.0, 0.0), 0.045) },
-            card_hover: if dark { hsla((1.0, 1.0, 1.0), 0.13) } else { hsla((0.0, 0.0, 0.0), 0.075) },
+            card_bg: hsla(card_bg, 1.0),
+            card_hover: if dark { hsla(WHITE, 0.06) } else { hsla(hex("#f4f4f5"), 1.0) },
             popover_bg: hsla(popover_bg, 1.0),
-            fg: hsla(fg, if dark { 1.0 } else { 0.82 }),
-            dim_fg: hsla(dim, if dark { 0.78 } else { 0.78 }),
-            border: hsla(border, if dark { 0.11 } else { 0.10 }),
+            fg: hsla(fg, 1.0),
+            dim_fg: hsla(dim, 1.0),
+            border: hsla(border, if dark { 0.06 } else { 1.0 }),
             accent: hsla(solid, 1.0),
-            accent_hover: hsla(color::mix(solid, if dark { WHITE } else { BLACK }, 0.12), 1.0),
+            accent_hover: if dark { hsla(hex("#007251"), 1.0) } else { hsla(hex("#008665"), 1.0) },
             accent_fg: hsla(accent_fg, 1.0),
             accent_text: hsla(standalone, 1.0),
             danger: hsla(danger, 1.0),
-            danger_fg: hsla((1.0, 1.0, 1.0), 1.0),
+            danger_fg: hsla(WHITE, 1.0),
             warning: hsla(warning, 1.0),
             success: hsla(success, 1.0),
-            hover: if dark { hsla((1.0, 1.0, 1.0), 0.07) } else { hsla((0.0, 0.0, 0.0), 0.05) },
-            selected: hsla(solid, 0.24),
-            playing_bg: hsla(playing_row, 0.85),
+            hover: if dark { hsla(WHITE, 0.04) } else { hsla(hex("#f4f4f5"), 1.0) },
+            selected: if dark { hsla(standalone, 0.18) } else { hsla(solid, 0.12) },
+            playing_bg: if dark { hsla(solid, 0.24) } else { hsla(solid, 0.12) },
             playing_fg: hsla(playing_fg, 1.0),
             ring: hsla(standalone, 0.9),
             blurred,

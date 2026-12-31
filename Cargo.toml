@@ -1,14 +1,14 @@
 [package]
-name = "mixtapes"
+name = "polaris-player"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "A modern, Linux-first YouTube Music player"
-default-run = "mixtapes"
+description = "Polaris Player: a YouTube Music player built with GPUI"
+default-run = "polaris-player"
 
 [[bin]]
-name = "mixtapes"
+name = "polaris-player"
 path = "src/main.rs"
 
 [dependencies]

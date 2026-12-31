@@ -1,4 +1,4 @@
-//! Mixtapes entry point: a GPUI desktop music player.
+//! Polaris Player entry point: a GPUI desktop music player.
 //!
 //! Boot order:
 //! 1. process tunables before any thread exists,
@@ -72,7 +72,7 @@ fn main() {
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
-        .thread_name("mixtapes-net")
+        .thread_name("polaris-player-net")
         .enable_all()
         .build()
     {
@@ -188,11 +188,15 @@ fn main() {
         tray::start(&core, async_cx.clone());
 
         let bounds = Bounds::centered(None, size(px(initial_width as f32), px(initial_height as f32)), cx);
+        let window_icon = image::load_from_memory(include_bytes!("../assets/polaris/icon.png"))
+            .ok()
+            .map(|img| Arc::new(img.to_rgba8()));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Mixtapes".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("Polaris Player".into()), ..Default::default() }),
             window_min_size: Some(size(px(420.0), px(480.0))),
-            app_id: Some("com.pocoguy.Muse".into()),
+            app_id: Some("fun.staraep.PolarisPlayer".into()),
+            icon: window_icon,
             window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };

@@ -115,7 +115,7 @@ pub fn spawn() -> anyhow::Result<(AudioHandle, AudioEvents)> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
 
     let thread = std::thread::Builder::new()
-        .name("mixtapes-audio".into())
+        .name("polaris-player-audio".into())
         .spawn(move || run_loop(cmd_rx, control_tx, telemetry_tx, ready_tx))?;
 
     ready_rx.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("audio thread died during setup")))?;
@@ -195,7 +195,7 @@ fn run_loop(
         // thread. Build the source by hand and attach it to this thread's context.
         {
             let engine = glib::thread_guard::ThreadGuard::new(engine.clone());
-            let ticker = glib::timeout_source_new(POSITION_TICK, Some("mixtapes-position-tick"), glib::Priority::DEFAULT, move || {
+            let ticker = glib::timeout_source_new(POSITION_TICK, Some("polaris-player-position-tick"), glib::Priority::DEFAULT, move || {
                 engine.get_ref().tick();
                 glib::ControlFlow::Continue
             });
@@ -802,7 +802,7 @@ mod tests {
     #[ignore]
     fn a_song_with_cover_art_plays_without_a_picture_decoder() {
         gst::init().unwrap();
-        let music = glib::user_special_dir(glib::UserDirectory::Music).unwrap().join("Mixtapes");
+        let music = glib::user_special_dir(glib::UserDirectory::Music).unwrap().join("Polaris Player");
         fn first_audio(dir: &std::path::Path) -> Option<std::path::PathBuf> {
             let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
             entries.sort();

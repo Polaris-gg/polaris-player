@@ -1,24 +1,15 @@
 //! Application asset source: the bundled Lucide/GPUI Kit icon catalog plus the
-//! handful of Mixtapes SVG icons that ship in `assets/`.
+//! Polaris brand SVGs and app icon that ship in `assets/polaris/`.
 
 use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-/// Icons that are not part of Lucide, embedded from the repository assets.
+/// Polaris brand assets, embedded from the repository.
 const OWN_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "muse/logo.svg",
-        include_bytes!("../../assets/icons/hicolor/scalable/apps/com.pocoguy.Muse.svg"),
-    ),
-    (
-        "muse/symbolic.svg",
-        include_bytes!("../../assets/icons/hicolor/symbolic/apps/com.pocoguy.Muse-symbolic.svg"),
-    ),
-    (
-        "muse/devel.svg",
-        include_bytes!("../../assets/icons/hicolor/scalable/apps/com.pocoguy.Muse.Devel.svg"),
-    ),
+    ("polaris/logo.svg", include_bytes!("../../assets/polaris/logo.svg")),
+    ("polaris/logo-light.svg", include_bytes!("../../assets/polaris/logo-light.svg")),
+    ("polaris/icon.png", include_bytes!("../../assets/polaris/icon.png")),
 ];
 
 /// The asset source registered with `gpui_kit::application().with_assets`.

@@ -53,12 +53,12 @@ pub fn raise_fd_limit() {
 pub fn set_app_user_model_id() {
     #[cfg(windows)]
     // SAFETY: a static NUL-terminated string, set before any window exists.
-    if let Err(err) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("com.pocoguy.Muse")) } {
+    if let Err(err) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("fun.staraep.PolarisPlayer")) } {
         tracing::warn!(%err, "AppUserModelID not set");
     }
 }
 
-/// Make mixtapes:// links open this exe on Windows, for the current user. The
+/// Make polaris:// links open this exe on Windows, for the current user. The
 /// installer registers the same keys; doing it here too covers the portable
 /// build and a moved install. The link reaches the running window through
 /// GApplication's open, as on Linux.
@@ -69,14 +69,14 @@ pub fn register_link_scheme() {
         let exe = exe.display().to_string();
         let command = format!("\"{exe}\" \"%1\"");
         let values: [(&str, Option<&str>, &str); 4] = [
-            (r"Software\Classes\mixtapes", None, "URL:Mixtapes link"),
-            (r"Software\Classes\mixtapes", Some("URL Protocol"), ""),
-            (r"Software\Classes\mixtapes\DefaultIcon", None, &exe),
-            (r"Software\Classes\mixtapes\shell\open\command", None, &command),
+            (r"Software\Classes\polaris", None, "URL:Polaris Player link"),
+            (r"Software\Classes\polaris", Some("URL Protocol"), ""),
+            (r"Software\Classes\polaris\DefaultIcon", None, &exe),
+            (r"Software\Classes\polaris\shell\open\command", None, &command),
         ];
         for (key, name, value) in values {
             if let Err(err) = set_registry_string(key, name, value) {
-                tracing::warn!(%err, key, "mixtapes:// link registration failed");
+                tracing::warn!(%err, key, "polaris:// link registration failed");
                 return;
             }
         }
@@ -101,7 +101,7 @@ fn set_registry_string(key: &str, name: Option<&str>, value: &str) -> windows::c
 }
 
 /// Put the install's own folder first on PATH on Windows and macOS.
-/// yt-dlp looks up node and ffmpeg on PATH, and the installer (or Mixtapes.app's
+/// yt-dlp looks up node and ffmpeg on PATH, and the installer (or Polaris Player.app's
 /// Contents/MacOS) puts them beside the app. A Finder launch on macOS also has
 /// none of the shell's PATH to find them elsewhere.
 pub fn prefer_bundled_programs() {
@@ -119,7 +119,7 @@ pub fn prefer_bundled_programs() {
     }
 }
 
-/// Point GLib, GTK and GStreamer at what Mixtapes.app carries in
+/// Point GLib, GTK and GStreamer at what Polaris Player.app carries in
 /// Contents/Resources. Homebrew's builds look in Homebrew's prefix, which a
 /// Mac without Homebrew lacks. Variables already set win, and a run outside
 /// a bundle changes nothing.
@@ -178,7 +178,7 @@ pub fn use_bundled_fonts() {
         use objc2_core_foundation::CFURL;
         use objc2_core_text::{CTFontManagerRegisterFontsForURL, CTFontManagerScope};
         let exe = std::env::current_exe().ok();
-        // Mixtapes.app/Contents/Resources/share/fonts, or the repository's fonts/ for a cargo run.
+        // Polaris Player.app/Contents/Resources/share/fonts, or the repository's fonts/ for a cargo run.
         let bundled = exe.as_deref().and_then(|e| Some(e.parent()?.parent()?.join("Resources/share/fonts")));
         let source = cfg!(debug_assertions).then(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts"));
         let Some(dir) = bundled.into_iter().chain(source).find(|d| d.is_dir()) else { return };
@@ -280,7 +280,7 @@ pub fn init_logging(paths: &Paths) {
 }
 
 /// Windows release builds have no console, so the log also goes to
-/// %LOCALAPPDATA%\muse\mixtapes.log. Appended to, not recreated: a second
+/// %LOCALAPPDATA%\muse\polaris-player.log. Appended to, not recreated: a second
 /// launch runs this before handing over to the first, and truncating would
 /// cut the running instance's log. It starts over past LOG_FILE_LIMIT.
 #[cfg(windows)]
@@ -290,7 +290,7 @@ where
 {
     const LOG_FILE_LIMIT: u64 = 5 * 1024 * 1024;
     // The data folder, not the cache: GLib puts that in INetCache on Windows.
-    let path = paths.data_dir.join("mixtapes.log");
+    let path = paths.data_dir.join("polaris-player.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_FILE_LIMIT) {
         let _ = std::fs::remove_file(&path);
     }
@@ -309,7 +309,7 @@ type FilterHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_subscr
 static FILTER: std::sync::OnceLock<FilterHandle> = std::sync::OnceLock::new();
 
 fn filter_for(debug: bool) -> &'static str {
-    if debug { "mixtapes=debug,info" } else { "mixtapes=info,warn" }
+    if debug { "polaris_player=debug,info" } else { "polaris_player=info,warn" }
 }
 
 pub fn debug_logs(paths: &Paths) -> bool {

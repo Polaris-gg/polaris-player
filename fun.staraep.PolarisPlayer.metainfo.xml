@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>fun.staraep.PolarisPlayer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Polaris Player</name>
+  <summary>A modern YouTube Music player built with GPUI</summary>
+
+  <description>
+    <p>
+      Polaris Player is a YouTube Music player built with Rust and GPUI, Zed's GPU-accelerated UI framework.
+      Browse your library, search for music, create playlists, and enjoy seamless playback with MPRIS
+      integration, synced lyrics, scrobbling, Discord presence and a responsive layout.
+    </p>
+    <p>
+      Polaris Player is a rebranded GPL-3.0-or-later fork of Mixtapes. It is not affiliated with YouTube or Google.
+    </p>
+  </description>
+
+  <developer id="fun.staraep">
+    <name>Polaris</name>
+  </developer>
+
+  <launchable type="desktop-id">fun.staraep.PolarisPlayer.desktop</launchable>
+
+  <url type="homepage">https://github.com/prism-shader/polaris-player</url>
+  <url type="bugtracker">https://github.com/prism-shader/polaris-player/issues</url>
+  <url type="vcs-browser">https://github.com/prism-shader/polaris-player</url>
+  <url type="donation">https://ko-fi.com/M8P12091FB</url>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="2026-12-30.0" date="2026-12-30">
+      <url type="details">https://github.com/prism-shader/polaris-player/releases</url>
+      <description>
+        <p>Polaris Player arrives: Mixtapes rewritten on GPUI with the Polaris identity, purple-free emerald accents, refreshed icons and the same music, lyrics, downloads and library.</p>
+        <ul>
+          <li>New GPUI interface replacing GTK4 and libadwaita</li>
+          <li>Polaris emerald theme, logo and app icon</li>
+          <li>Player bar, queue, now playing view, lyrics and all pages ported</li>
+          <li>MPRIS, scrobbling, Discord presence and local library kept</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

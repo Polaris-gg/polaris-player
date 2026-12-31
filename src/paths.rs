@@ -64,7 +64,7 @@ impl Paths {
             stream_cache_dir: cache_dir.join("streams"),
             data_dir,
             cache_dir,
-            music_override: Some(root.join("Music/Mixtapes")),
+            music_override: Some(root.join("Music/Polaris Player")),
         }
     }
 
@@ -73,7 +73,7 @@ impl Paths {
         if let Some(dir) = &self.music_override {
             return dir.clone();
         }
-        glib::user_special_dir(glib::UserDirectory::Music).unwrap_or_else(|| glib::home_dir().join("Music")).join("Mixtapes")
+        glib::user_special_dir(glib::UserDirectory::Music).unwrap_or_else(|| glib::home_dir().join("Music")).join("Polaris Player")
     }
 
     /// <music_dir>/Playlists/<title>.jpg, a playlist's mirrored cover. None for an empty title.

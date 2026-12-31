@@ -29,11 +29,11 @@ use crate::ui::root::AppRoot;
 use crate::ui::theme::AppTheme;
 
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2Flibrary";
-const REPO_URL: &str = "https://github.com/m-obeid/Mixtapes";
-const ISSUES_URL: &str = "https://github.com/m-obeid/Mixtapes/issues";
+const REPO_URL: &str = "https://github.com/prism-shader/polaris-player";
+const ISSUES_URL: &str = "https://github.com/prism-shader/polaris-player/issues";
 const KOFI_URL: &str = "https://ko-fi.com/M8P12091FB";
 const SPONSORS_URL: &str = "https://github.com/sponsors/m-obeid";
-const RELEASES_URL: &str = "https://github.com/m-obeid/Mixtapes/releases/tag";
+const RELEASES_URL: &str = "https://github.com/prism-shader/polaris-player/releases/tag";
 
 pub const LOGIN_SKIPPED_PREF: &str = "login_skipped";
 pub const ONBOARDING_DONE_PREF: &str = "onboarding_done";
@@ -41,7 +41,7 @@ pub const SHOW_RELEASE_NOTES_PREF: &str = "show_release_notes";
 pub const LAST_SEEN_VERSION_PREF: &str = "last_seen_version";
 pub const SHOW_DONATION_PROMPT_PREF: &str = "show_donation_prompt";
 
-const METAINFO: &str = include_str!("../../com.pocoguy.Muse.metainfo.xml");
+const METAINFO: &str = include_str!("../../fun.staraep.PolarisPlayer.metainfo.xml");
 
 // -- preference helpers ------------------------------------------------------
 
@@ -573,7 +573,7 @@ impl LoginView {
             .gap_3()
             .child(subheading(tr!("Which Channel?"), theme))
             .child(body_text(
-                tr!("Your Google account has more than one channel. Pick the one whose library Mixtapes should show. You can change this later under Preferences."),
+                tr!("Your Google account has more than one channel. Pick the one whose library Polaris Player should show. You can change this later under Preferences."),
                 theme,
             ))
             .child(panel(theme, rows))
@@ -697,8 +697,8 @@ impl OnboardingView {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(div().size(px(76.0)).rounded_full().bg(theme.selected).flex().items_center().justify_center().child(icon(IconName::Music, 38.0, theme.accent_text)))
-            .child(heading(tr!("Welcome to Mixtapes"), theme))
+            .child(gpui_kit::img("polaris/icon.png").size(px(96.0)))
+            .child(heading(tr!("Welcome to Polaris Player"), theme))
             .child(div().max_w(px(340.0)).text_center().child(muted_text(
                 tr!("A modern YouTube Music player with downloads, lyrics and scrobbling. Let's get you set up."),
                 theme,
@@ -942,7 +942,7 @@ impl OnboardingView {
             )
             .child(div().h(px(8.0)))
             .child(div().max_w(px(340.0)).text_center().child(muted_text(
-                tr!("Mixtapes is free. If you like it, you can support my work."),
+                tr!("Polaris Player is free. If you like it, you can support the original Mixtapes project."),
                 theme,
             )))
             .child(donate_row())
@@ -1095,7 +1095,7 @@ impl Render for ReleaseNotesView {
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(white())
-                        .child(tr!("This version of Mixtapes was made possible by users like you!")),
+                        .child(tr!("This version of Polaris Player was made possible by users like you!")),
                 )
                 .child(
                     div()
@@ -1103,7 +1103,7 @@ impl Render for ReleaseNotesView {
                         .text_center()
                         .text_xs()
                         .text_color(white().opacity(0.92))
-                        .child(tr!("I love making Mixtapes and my other projects, but I can't do it without help. Support my work with a donation:")),
+                        .child(tr!("I love making Polaris Player and my other projects, but I can't do it without help. Support my work with a donation:")),
                 )
                 .child(donate_row());
             column = column.child(banner);
@@ -1231,14 +1231,7 @@ pub fn open_about(_core: &CoreRef, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = crate::ui::theme::theme(cx);
         let version = current_version();
-        let icon_block = div()
-            .size(px(72.0))
-            .rounded_full()
-            .bg(theme.selected)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(IconName::Music, 36.0, theme.accent_text));
+        let icon_block = gpui_kit::img("polaris/icon.png").size(px(84.0));
         let github = Button::new("about-github")
             .secondary()
             .rounded_full()
@@ -1254,7 +1247,7 @@ pub fn open_about(_core: &CoreRef, window: &mut Window, cx: &mut App) {
             .rounded_full()
             .label("Ko-fi")
             .on_click(|_, _, cx| cx.open_url(KOFI_URL));
-        dialog.title(tr!("About Mixtapes")).w(px(460.0)).child(
+        dialog.title(tr!("About Polaris Player")).w(px(460.0)).child(
             div()
                 .w_full()
                 .v_flex()
@@ -1262,8 +1255,8 @@ pub fn open_about(_core: &CoreRef, window: &mut Window, cx: &mut App) {
                 .gap_3()
                 .p_2()
                 .child(icon_block)
-                .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(theme.fg).child("Mixtapes"))
-                .child(div().text_sm().text_color(theme.dim_fg).child(tr!("by POCOGuy")))
+                .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(theme.fg).child("Polaris Player"))
+                .child(div().text_sm().text_color(theme.dim_fg).child(tr!("based on Mixtapes by Mohamad Obeid")))
                 .child(div().text_xs().text_color(theme.dim_fg).child(tr!("Version {version}", version = version)))
                 .child(
                     div()
@@ -1271,11 +1264,11 @@ pub fn open_about(_core: &CoreRef, window: &mut Window, cx: &mut App) {
                         .text_center()
                         .text_sm()
                         .text_color(theme.fg)
-                        .child(tr!("A modern, Linux-first YouTube Music player with downloads, lyrics and scrobbling.")),
+                        .child(tr!("A modern YouTube Music player built with GPUI.")),
                 )
                 .child(div().flex().flex_row().flex_wrap().justify_center().gap_2().child(github).child(issues).child(kofi))
                 .child(div().text_xs().text_color(theme.dim_fg).child("GPL-3.0-or-later"))
-                .child(div().text_xs().text_color(theme.dim_fg).child("© 2026 POCOGuy")),
+                .child(div().text_xs().text_color(theme.dim_fg).child("© 2026 Polaris contributors")),
         )
     });
 }

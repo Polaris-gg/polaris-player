@@ -39,7 +39,7 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: mixtapes-gpui
+          shared-key: polaris-player
       - name: cargo check
         run: cargo check --all-targets
 
@@ -66,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: mixtapes-gpui
+          shared-key: polaris-player
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
 
@@ -93,11 +93,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: mixtapes-gpui
+          shared-key: polaris-player
       - name: cargo build --release
         run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: mixtapes-linux-x86_64
-          path: target/release/mixtapes
+          name: polaris-player-linux-x86_64
+          path: target/release/polaris-player
           if-no-files-found: error

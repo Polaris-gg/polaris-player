@@ -20,7 +20,7 @@ const RECONNECT_BACKOFF: [u64; 5] = [3, 5, 10, 15, 30];
 /// Below Discord's limit of about five updates per 20 seconds.
 const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const MIXTAPES_LOGO: &str = "https://raw.githubusercontent.com/m-obeid/Mixtapes/main/screenshots/omori-mixtape.png";
+const MIXTAPES_LOGO: &str = "https://raw.githubusercontent.com/prism-shader/polaris-player/gpui/assets/polaris/icon.png";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -94,10 +94,10 @@ pub fn build_activity(snap: &Snapshot, options: &Options, now_ms: i64) -> Option
     let (title, artist) = (title.as_str(), artist.as_str());
 
     let mut assets = if snap.thumb.starts_with("http") {
-        let text = [snap.album.as_str(), title].into_iter().find(|t| !t.is_empty()).unwrap_or("Mixtapes");
+        let text = [snap.album.as_str(), title].into_iter().find(|t| !t.is_empty()).unwrap_or("Polaris Player");
         json!({"large_image": snap.thumb, "large_text": text.chars().take(128).collect::<String>()})
     } else {
-        json!({"large_image": MIXTAPES_LOGO, "large_text": "Mixtapes"})
+        json!({"large_image": MIXTAPES_LOGO, "large_text": "Polaris Player"})
     };
     if options.small_icon {
         // The icon mirrors the transport button, like the Python app.

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Polaris Player
+Comment=A modern YouTube Music player built with GPUI
+Exec=polaris-player %U
+Icon=fun.staraep.PolarisPlayer
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=youtube;music;streaming;player;audio;polaris;
+StartupNotify=true
+MimeType=x-scheme-handler/polaris;

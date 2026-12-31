@@ -36,7 +36,7 @@ use crate::ui::theme::{theme_for, AppTheme};
 const HISTORY_MODES: [(&str, &str); 3] = [("immediate", "Immediately"), ("after_30s", "After 30 seconds"), ("never", "Never")];
 const FORMAT_LABELS: [&str; 5] = ["Opus (smallest)", "MP3 (universal)", "M4A (Apple)", "FLAC (lossless)", "OGG (Vorbis)"];
 const STRUCTURE_LABELS: [&str; 3] = ["Artist / Album / Song", "Artist / Song", "No folders"];
-const DISPLAY_LABELS: [&str; 3] = ["App Name (Mixtapes)", "Artist", "Song Title"];
+const DISPLAY_LABELS: [&str; 3] = ["App Name (Polaris Player)", "Artist", "Song Title"];
 const MATCH_KEYS: [&str; 2] = ["quality", "strict"];
 const MATCH_LABELS: [&str; 2] = ["Quality-aware", "Strict"];
 const SECOND_LINE_LABELS: [&str; 5] = ["Off", "Auto", "Romanization", "Translation", "Background"];
@@ -1642,7 +1642,7 @@ impl PreferencesView {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.fg).child(tr!("Reset Mixtapes")))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.fg).child(tr!("Reset Polaris Player")))
                     .child(note(
                         tr!("Sign out, clear settings and caches, and run the setup again. Downloads and playlists kept on this device stay."),
                         theme,
@@ -1652,10 +1652,10 @@ impl PreferencesView {
                 Button::new("pref-reset")
                     .danger()
                     .rounded_full()
-                    .label(tr!("Reset Mixtapes"))
+                    .label(tr!("Reset Polaris Player"))
                     .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
                         let weak = cx.entity().downgrade();
-                        let title = tr!("Reset Mixtapes?");
+                        let title = tr!("Reset Polaris Player?");
                         let body = tr!(
                             "This signs you out, clears your settings and every cache, and restarts into the setup. Downloaded songs and the playlists and likes kept on this device stay."
                         );
@@ -1736,8 +1736,8 @@ impl PreferencesView {
         let folder_for_ok = folder.clone();
         let title = tr!("Move Your Downloads?");
         let body = trn!(
-            "Mixtapes restarts to use the new folder, and playback stops. {n} downloaded song can move there, or stay where it is and no longer show in the app.",
-            "Mixtapes restarts to use the new folder, and playback stops. {n} downloaded songs can move there, or stay where they are and no longer show in the app.",
+            "Polaris Player restarts to use the new folder, and playback stops. {n} downloaded song can move there, or stay where it is and no longer show in the app.",
+            "Polaris Player restarts to use the new folder, and playback stops. {n} downloaded songs can move there, or stay where they are and no longer show in the app.",
             count
         );
         let ok = tr!("Move Them");
@@ -1812,7 +1812,7 @@ impl PreferencesView {
             } else {
                 cx.update(|cx| {
                     let _ = root.update(cx, |root, cx| {
-                        root.toast(tr!("Reset done. Start Mixtapes again to run the setup."), cx);
+                        root.toast(tr!("Reset done. Start Polaris Player again to run the setup."), cx);
                         root.on_prefs_changed(cx);
                     });
                 });

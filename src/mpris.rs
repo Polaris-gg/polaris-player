@@ -29,11 +29,11 @@ use crate::player::Player;
 use crate::state::PlayerEvent;
 use crate::ui::cover::{fetch_cover_bytes, track_cover_address};
 
-/// Owns `org.mpris.MediaPlayer2.Mixtapes`, the name the Python app took.
-const BUS_SUFFIX: &str = "Mixtapes";
-const IDENTITY: &str = "Mixtapes";
-const DESKTOP_ENTRY: &str = "com.pocoguy.Muse";
-const TRACK_ID_PREFIX: &str = "/com/pocoguy/Muse/track";
+/// Owns `org.mpris.MediaPlayer2.PolarisPlayer`.
+const BUS_SUFFIX: &str = "PolarisPlayer";
+const IDENTITY: &str = "Polaris Player";
+const DESKTOP_ENTRY: &str = "fun.staraep.PolarisPlayer";
+const TRACK_ID_PREFIX: &str = "/fun/staraep/PolarisPlayer/track";
 /// Art below this is upscaled: some clients render small covers badly.
 const MIN_ART_SIZE: i32 = 512;
 

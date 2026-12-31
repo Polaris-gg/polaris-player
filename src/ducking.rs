@@ -18,7 +18,7 @@ const PREFIX: &str = "org.mpris.MediaPlayer2.";
 
 /// Whether a bus name is another player. playerctld and KDE Connect mirror other players, this one included.
 fn is_other_player(name: &str) -> bool {
-    name.strip_prefix(PREFIX).is_some_and(|rest| !rest.starts_with("Mixtapes") && !rest.starts_with("playerctld") && !rest.starts_with("kdeconnect"))
+    name.strip_prefix(PREFIX).is_some_and(|rest| !rest.starts_with("PolarisPlayer") && !rest.starts_with("Mixtapes") && !rest.starts_with("playerctld") && !rest.starts_with("kdeconnect"))
 }
 
 async fn other_player_playing(connection: &Connection) -> bool {
@@ -71,6 +71,7 @@ mod tests {
     fn only_real_other_players_count() {
         assert!(is_other_player("org.mpris.MediaPlayer2.firefox.instance_1_23"));
         assert!(is_other_player("org.mpris.MediaPlayer2.spotify"));
+        assert!(!is_other_player("org.mpris.MediaPlayer2.PolarisPlayer"));
         assert!(!is_other_player("org.mpris.MediaPlayer2.Mixtapes"));
         assert!(!is_other_player("org.mpris.MediaPlayer2.playerctld"));
         assert!(!is_other_player("org.freedesktop.Notifications"));

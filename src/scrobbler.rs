@@ -24,7 +24,7 @@ const EMBEDDED_LASTFM_API_SECRET: &str = "51523d91a6e58babdb0b06b130f5ec45";
 const LASTFM_API_ROOT: &str = "https://ws.audioscrobbler.com/2.0/";
 const LASTFM_AUTH_URL: &str = "https://www.last.fm/api/auth/";
 const LISTENBRAINZ_API_ROOT: &str = "https://api.listenbrainz.org";
-const USER_AGENT: &str = "Mixtapes (https://pocoguy.com/#!/mixtapes)";
+const USER_AGENT: &str = "Polaris Player (https://github.com/prism-shader/polaris-player)";
 
 /// Last.fm never takes a track under 30 seconds.
 const MIN_TRACK_LENGTH: f64 = 30.0;
@@ -905,8 +905,8 @@ fn ignored_listens(data: &Value) -> Vec<(String, String, String)> {
 
 fn listenbrainz_metadata(entry: &Entry) -> Value {
     let mut info = json!({
-        "media_player": "Mixtapes",
-        "submission_client": "Mixtapes",
+        "media_player": "Polaris Player",
+        "submission_client": "Polaris Player",
         "music_service": "music.youtube.com",
     });
     if entry.duration > 0 {

@@ -1070,7 +1070,7 @@ static CROP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn crop_temp_path() -> PathBuf {
     std::env::temp_dir().join(format!(
-        "mixtapes_crop_{}_{}.png",
+        "polaris_player_crop_{}_{}.png",
         std::process::id(),
         CROP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ))
