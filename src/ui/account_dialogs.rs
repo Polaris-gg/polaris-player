@@ -16,7 +16,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, px, rgb, white, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    div, Div, linear_color_stop, linear_gradient, px, rgb, white, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use serde_json::Value;

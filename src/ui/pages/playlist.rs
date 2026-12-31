@@ -700,7 +700,8 @@ impl PlaylistPage {
             self.description_expanded = false;
             match self.core.local.details(&self.id) {
                 Some(details) => {
-                    self.apply_details(&self.id, details, cx);
+                    let id_for_apply = self.id.clone();
+                    self.apply_details(&id_for_apply, details, cx);
                     self.loading = false;
                     self.empty_message = "This playlist has no songs".to_owned();
                 }
@@ -966,8 +967,8 @@ impl PlaylistPage {
         let track_len = details.tracks.len();
         let song_count = count_text(track_len, is_podcast);
         let mut display_count = song_count.clone();
-        let mut kind_label = "Playlist".to_owned();
-        let mut author_text = String::new();
+        let mut kind_label;
+        let mut author_text;
         let mut is_owned = false;
         let authenticated = self.core.net.client().is_authenticated();
         let account = self.account_name();

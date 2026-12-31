@@ -134,6 +134,7 @@ impl AppTheme {
         let dim = if dark { hex("#818181") } else { hex("#71717b") };
         let border = if dark { WHITE } else { hex("#e4e4e7") };
 
+        let has_blur = blurred.is_some();
         let playing_row = color::mix(view_bg, solid, if dark { 0.18 } else { 0.12 });
         let playing_fg = if dark { standalone } else { color::ensure_contrast(standalone, playing_row, color::WCAG_AAA) };
 
@@ -169,7 +170,7 @@ impl AppTheme {
             playing_fg: hsla(playing_fg, 1.0),
             ring: hsla(standalone, 0.9),
             blurred,
-            blur_active: blur_active && blurred.is_some(),
+            blur_active: blur_active && has_blur,
             tinted,
         }
     }

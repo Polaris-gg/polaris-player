@@ -76,7 +76,7 @@ impl QueuePanel {
         cx.notify();
     }
 
-    fn render_row(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_row(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::theme(cx);
         let tracks = self.the_core.player.queue_tracks();
         let Some(track) = tracks.get(index).cloned() else {
@@ -92,8 +92,6 @@ impl QueuePanel {
         let artist_color = if playing { theme.playing_fg.opacity(0.75) } else { theme.dim_fg };
         let drag = QueueDrag { from: index, title: track.title.clone().into() };
         let drop_theme = theme.clone();
-        let _ = window;
-
         let mut row = div()
             .id(("queue-row", index))
             .h(px(54.0))

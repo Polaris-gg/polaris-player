@@ -212,7 +212,7 @@ impl AppRoot {
     pub fn new(core: CoreRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = cx.entity();
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("Search...")));
-        let search_focus = search_input.read(cx).focus_handle().clone();
+        let search_focus = search_input.read(cx).focus_handle(cx);
 
         let home = cx.new(|cx| HomePage::new(core.clone(), root.clone(), cx));
         let explore = cx.new(|cx| ExplorePage::new(core.clone(), root.clone(), cx));
