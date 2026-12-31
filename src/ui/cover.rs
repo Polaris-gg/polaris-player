@@ -325,7 +325,12 @@ impl CoverCache {
                         if url_key.is_empty() || inner.cache.borrow().contains_key(&CoverCache::key(&url_key, target)) {
                             let _ = cx.update(|cx| cx.refresh_windows());
                         } else {
-                            let bytes = load_address(&net, &address, target, true).await;
+                            let net_for_load = net.clone();
+                            let address_for_load = address.clone();
+                            let bytes = net
+                                .spawn(async move { load_address(&net_for_load, &address_for_load, target, true).await })
+                                .await
+                                .unwrap_or_else(|err| Err(err.to_string()));
                             if let Ok((encoded, format)) = bytes {
                                 inner.insert(CoverCache::key(&address, target), Arc::new(GpuiImage::from_bytes(format, encoded)));
                                 let _ = cx.update(|cx| cx.refresh_windows());
@@ -350,7 +355,13 @@ impl CoverCache {
             .spawn(async move |cx| {
                 // Let the layout settle before paying for a cover that scrolled by.
                 cx.background_executor().timer(LOAD_SETTLE).await;
-                let result = load_address(&inner.net, &url, target, force).await;
+                let net_for_load = inner.net.clone();
+                let url_for_load = url.clone();
+                let result = inner
+                    .net
+                    .spawn(async move { load_address(&net_for_load, &url_for_load, target, force).await })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
                 inner.loading.borrow_mut().remove(&key);
                 match result {
                     Ok((encoded, format)) => {
