@@ -8,4 +8,5 @@ Type=Application
 Categories=AudioVideo;Audio;Player;Music;
 Keywords=youtube;music;streaming;player;audio;polaris;
 StartupNotify=true
+StartupWMClass=fun.staraep.PolarisPlayer
 MimeType=x-scheme-handler/polaris;
